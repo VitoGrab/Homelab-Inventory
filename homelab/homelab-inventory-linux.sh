@@ -496,12 +496,70 @@ write_unraid_array() {
     if ((count == 0)); then echo '    disks: []'; fi
 }
 
+# Resource mappings are cluster-scoped; keep every node entry, including
+# alternative devices on the same node. Do not query or change device state.
+write_proxmox_resource_mappings() {
+    local kind raw selected rc
+    echo '  resource_mappings:'
+    for kind in pci usb; do
+        printf '    %s:\n' "$kind"
+        if ! command -v pvesh >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+            kv 6 status unavailable
+            echo '      mappings: null'
+            continue
+        fi
+        raw=$(pvesh get "/cluster/mapping/$kind" --output-format json 2>/dev/null)
+        rc=$?
+        if ((rc != 0)); then
+            kv 6 status "exit_$rc"
+            echo '      mappings: null'
+            continue
+        fi
+        selected=$(printf '%s' "$raw" | python3 -c '
+import json, sys
+
+items = json.load(sys.stdin)
+if not isinstance(items, list):
+    raise ValueError("Expected mapping list")
+result = []
+seen = set()
+for item in items:
+    if not isinstance(item, dict):
+        raise ValueError("Invalid mapping")
+    identity = item.get("id")
+    entries = item.get("map")
+    if (not isinstance(identity, str) or not identity or identity in seen
+            or not isinstance(entries, list)
+            or not all(isinstance(entry, str) and entry for entry in entries)):
+        raise ValueError("Invalid mapping identity or entries")
+    seen.add(identity)
+    record = {"id": identity, "map": entries}
+    for key in ("mdev", "live-migration-capable"):
+        if type(item.get(key)) in (bool, int):
+            record[key] = item[key]
+    result.append(record)
+# JSON is valid YAML flow syntax. Preserve order within each map array.
+print(json.dumps(sorted(result, key=lambda x: x["id"]), ensure_ascii=True,
+                 separators=(",", ":"), allow_nan=False))
+' 2>/dev/null)
+        rc=$?
+        if ((rc != 0)) || [[ -z "$selected" ]]; then
+            kv 6 status invalid_response
+            echo '      mappings: null'
+            continue
+        fi
+        kv 6 status ok
+        printf '      mappings: %s\n' "$selected"
+    done
+}
+
 # Read-only host-level VM inventories. A guest scan is still required for
 # services and nested Docker workloads.
 write_virtualization() {
     echo 'virtualization:'
     if [[ "$platform" == proxmox ]]; then
         kv 2 provider proxmox
+        write_proxmox_resource_mappings
         local id config state
         local vmids ctids
         vmids=$(qm list 2>/dev/null | awk 'NR>1 && $1 ~ /^[0-9]+$/ {print $1}' || true)

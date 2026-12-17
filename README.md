@@ -167,7 +167,7 @@ Additional options: `--no-docker` on Linux; `-NoDocker` on Windows.
 
 | Platform | Host-side discovery |
 |---|---|
-| Proxmox VE | `qm list`, `qm status`, **allowlisted** fields from `qm config`; `pct list`, `pct status`, **allowlisted** fields from `pct config` |
+| Proxmox VE | `qm list`, `qm status`, **allowlisted** fields from `qm config`; `pct list`, `pct status`, **allowlisted** fields from `pct config`; cluster PCI/USB resource mappings |
 | Unraid | Libvirt VM resources from `virsh dominfo`, disks from `domblklist`, networks from `domiflist`; native LXC status + **allowlisted** entries in each LXC `config` file (including ich777's plugin, provided the container path is discoverable) |
 | TrueNAS SCALE | Read-only filtered `midclt` queries: `vm.query` and, where supported, `virt.instance.query`; both adapt to API availability. Native LXC status/config where LXC CLI is available |
 | Debian | Libvirt VM details where `virsh` is installed and accessible; otherwise treated as a host or guest OS |

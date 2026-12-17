@@ -96,6 +96,20 @@ scanning remains disabled pending verified segment/interface allowlists.
 Discovery reads the local QEMU and LXC lists using `pvesh get` with JSON output,
 then reads only network configuration lines using `qm config` / `pct config`.
 The node name must match the configured target. Guests are never started.
+
+The internal Linux inventory of each Proxmox host additionally collects
+cluster-wide PCI and USB resource mappings through read-only
+`pvesh get /cluster/mapping/pci --output-format json` and the corresponding
+USB endpoint. Results are stored under `virtualization.resource_mappings`,
+with independent status and structured mapping lists. The mapping ID and
+original ordered per-node property strings are retained, including multiple
+candidate devices on a node. Selected PCI sharing capability flags are
+retained when supplied. Free-text descriptions, digests and unrelated API
+fields are omitted. An empty successful list differs from unavailable,
+failed or invalid responses (null mappings). No hardware validation,
+passthrough changes or live allocation inference is performed. Cluster
+mappings may be duplicated across node reports; do not merge independent
+clusters solely by mapping ID.
 For a clustered deployment, nodes can share the `lab-pve` scope; nested `nested-pve` uses a
 separate scope. Guest identities are scope plus VMID. Policy is defined in
 `guests`; undocumented identities default to `pending`.
@@ -254,6 +268,10 @@ Requirements:
   from a running guest. Wait for confirmed shutdown and resource availability
   before starting the next guest. Manual resource declarations must account
   for all relevant owners, including guests not selected for collection.
+  Use collected PCI/USB resource mappings and direct passthrough references
+  as evidence for conflict detection, resolving them within the correct
+  cluster and node. Retain manual overrides for alternative devices,
+  mediated devices, SR-IOV and uncertain allocation.
 - Evaluate declared dependencies and affected dependents before interrupting
   a running guest. If additional dependent guests must be stopped, every
   affected guest must be eligible for interruption; stop dependents before
