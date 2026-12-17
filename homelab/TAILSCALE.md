@@ -80,16 +80,44 @@ Old reports for unobserved namespaces are not deleted automatically.
 
 No raw status, user identities, node keys, endpoints, authentication URLs
 or capability maps are saved. Reports still contain private network metadata.
-Do not publish them publicly. No Device Registry mutations occur in this stage.
+Do not publish them publicly. By default collection does not mutate the Device Registry.
 Coverage is the union of configured observer views, not an authoritative list
 of every registered device. Full policy files and DNS-server settings remain
 out of scope. An administrative API is deferred unless a demonstrated need
 justifies it.
 
+## Stage 6b: explicit registry integration
+
+Add `--registry` to collect-tailscale to persist normalized observations
+in the existing SQLite registry metadata, after all reports are published.
+No schema migration is necessary. A failed observer leaves the registry
+unchanged. Report publication and SQLite persistence are separate operations;
+a database failure may leave a newer report on disk.
+
+Use these subcommands with collect-inventory.py:
+
+```bash
+collect-tailscale --registry
+registry-tailscale-list
+registry-tailscale-bind lab.example node-id target:host
+registry-tailscale-bind lab.example node-id target:host --apply
+registry-tailscale-unbind lab.example node-id --apply
+```
+
+The bind command requires an exact existing active logical device key or UUID.
+An operator must independently verify the association. Rebinding requires
+`--replace --apply`; the default is preview. Bindings store the logical
+device UUID, not just its key. A retired, merged, archived or deleted device
+is reported as such, never silently redirected or reactivated. Missing
+observations are retained and labelled not-seen, not offline. No synthetic
+MACs, new logical devices, LAN lifecycle updates or hostname/IP-based merges
+are performed. Automatic evidence-based association during authenticated
+host collection is deferred to the next step.
+
 ## Tests
 
 ```bash
-.venv/bin/python -m unittest discover -s homelab -p 'test_tailscale_collection.py'
+.venv/bin/python -m unittest discover -s homelab -p 'test_tailscale*.py'
 ```
 
 References:

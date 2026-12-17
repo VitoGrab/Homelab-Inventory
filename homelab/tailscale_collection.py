@@ -293,7 +293,7 @@ def merge_reports(reports):
     return merged
 
 
-def run(config_path, remote=None):
+def run(config_path, remote=None, on_reports=None):
     enabled, root, sources = load_config(config_path)
     if not enabled:
         print("Tailscale: SKIPPED — disabled in configuration")
@@ -317,4 +317,6 @@ def run(config_path, remote=None):
         publish(output, report)
         print(f"Tailscale: OK — {len(report['devices'])} distinct devices from "
               f"{len(report['sources'])} observers -> {output}")
+    if on_reports is not None:
+        on_reports(merged)
     return 0

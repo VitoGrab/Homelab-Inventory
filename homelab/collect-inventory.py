@@ -23,6 +23,7 @@ import state_store
 import linux_collection
 import haos_collection
 import tailscale_collection
+import tailscale_registry
 import sqlite3
 import subprocess
 
@@ -859,7 +860,46 @@ def collect_tailscale(args):
             if client is not None:
                 client.close()
 
-    return tailscale_collection.run(args.config, remote=remote)
+    def persist(reports):
+        state_dir = BASE / "state"
+        state_dir.mkdir(mode=0o700, exist_ok=True)
+        with (state_dir / "registry.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with state_store.transaction(state_dir, write=True) as conn:
+                hv, registry, archive = state_store.read(conn)
+                tailscale_registry.update(registry, reports)
+                state_store.validate(hv, registry, archive)
+                state_store.write_registry(conn, registry, archive)
+        print(f"Tailscale registry: OK — {sum(len(r['devices']) for r in reports.values())} observations stored")
+
+    return tailscale_collection.run(args.config, remote=remote,
+                                    on_reports=persist if args.registry else None)
+
+
+def tailscale_registry_command(args):
+    state_dir = BASE / "state"
+    if args.action == "registry-tailscale-list":
+        _, registry, archive = state_store.load(state_dir)
+        tailscale_registry.display(registry, archive)
+        return 0
+    state_dir.mkdir(mode=0o700, exist_ok=True)
+    with (state_dir / "registry.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with state_store.transaction(state_dir, write=True) as conn:
+            hv, registry, archive = state_store.read(conn)
+            if args.action == "registry-tailscale-bind":
+                key = tailscale_registry.bind(registry, archive, args.tailnet,
+                                              args.node_id, args.device, args.replace)
+                print(f"Tailscale binding: {args.node_id} -> {key}")
+            else:
+                tailscale_registry.unbind(registry, args.tailnet, args.node_id)
+                print(f"Tailscale unbinding: {args.node_id}")
+            if args.apply:
+                state_store.validate(hv, registry, archive)
+                state_store.write_registry(conn, registry, archive)
+            else:
+                print("Preview only; use --apply to persist.")
+    return 0
 
 
 def main():
@@ -889,12 +929,27 @@ def main():
     sub.add_parser("state-migrate")
     sub.add_parser("state-check")
     sub.add_parser("registry-export")
-    sub.add_parser("collect-tailscale")
+    sub.add_parser("collect-tailscale").add_argument("--registry", action="store_true")
+    sub.add_parser("registry-tailscale-list")
+    for action in ("registry-tailscale-bind", "registry-tailscale-unbind"):
+        command = sub.add_parser(action)
+        command.add_argument("tailnet")
+        command.add_argument("node_id")
+        if action == "registry-tailscale-bind":
+            command.add_argument("device")
+            command.add_argument("--replace", action="store_true")
+        command.add_argument("--apply", action="store_true")
     args = parser.parse_args()
+    if args.action.startswith("registry-tailscale-"):
+        try:
+            return tailscale_registry_command(args)
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+            print(f"Tailscale registry: ERROR — {exc}", file=sys.stderr)
+            return 1
     if args.action == "collect-tailscale":
         try:
             return collect_tailscale(args)
-        except (OSError, ValueError, yaml.YAMLError) as exc:
+        except (OSError, ValueError, yaml.YAMLError, sqlite3.Error) as exc:
             print(f"Tailscale: ERROR — {exc}", file=sys.stderr)
             return 1
     if args.action in ("state-migrate", "state-check", "registry-export"):
