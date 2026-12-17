@@ -818,6 +818,7 @@ emit(json.load(sys.stdin), 4)
     probe_file os_release /etc/os-release
     if [[ "$platform" == unraid ]]; then probe_file unraid_version /etc/unraid-version; fi
     if [[ "$platform" == truenas_scale ]]; then probe truenas_version truenas_version; fi
+    if [[ "$platform" == pbs ]]; then probe pbs_version proxmox-backup-manager version; fi
     echo 'hardware:'
     cpu_model=$(awk -F: '/^model name[[:space:]]*:/ { sub(/^[[:space:]]+/, "", $2); print $2; exit }' /proc/cpuinfo 2>/dev/null || true)
     kv 2 cpu_model "$cpu_model"
