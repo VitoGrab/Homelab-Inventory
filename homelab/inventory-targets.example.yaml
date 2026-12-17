@@ -80,3 +80,12 @@ network:
   # Set scan_interface to the verified collector-side LAN interface
   # only when explicitly enabling active ARP discovery.
   virtual_ips: {}
+
+# Stage 6a: collect visible peers from the controller's existing local client.
+# No OAuth, credentials, account switching or active network scan.
+tailscale:
+  enabled: false
+  out_dir: ../reports/tailscale
+  timeout: 30
+  # Optional: guard against collecting from an unintended local profile.
+  # expected_magic_dns_suffix: lab.example

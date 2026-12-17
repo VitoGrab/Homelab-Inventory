@@ -22,6 +22,7 @@ import registry_lifecycle as lifecycle
 import state_store
 import linux_collection
 import haos_collection
+import tailscale_collection
 import sqlite3
 import subprocess
 
@@ -858,7 +859,14 @@ def main():
     sub.add_parser("state-migrate")
     sub.add_parser("state-check")
     sub.add_parser("registry-export")
+    sub.add_parser("collect-tailscale")
     args = parser.parse_args()
+    if args.action == "collect-tailscale":
+        try:
+            return tailscale_collection.run(args.config)
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            print(f"Tailscale: ERROR — {exc}", file=sys.stderr)
+            return 1
     if args.action in ("state-migrate", "state-check", "registry-export"):
         try:
             if args.action == "registry-export":

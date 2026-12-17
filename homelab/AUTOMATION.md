@@ -174,9 +174,17 @@ Scope and design requirements:
 - Keep Kept as the source for physical assets, distinct from the infrastructure
   Device Registry; allow explicit cross-references in private documentation.
 
-### Tailscale inventory integration (Stage 6, planned)
+### Tailscale inventory integration (Stage 6, in progress)
 
-- Add a read-only Tailscale collection adapter to the existing inventory CLI.
+- Stage 6a: local client inventory using read-only `tailscale status --json`.
+  Implemented; deployment verification pending. See [TAILSCALE.md](TAILSCALE.md).
+- Stage 6b: explicit, verified identity correlation with Device Registry.
+- Stage 6c: optional administrative API and multi-tailnet enrichment, followed
+  by combined workflow validation. OAuth is not required for local collection.
+
+Remaining design requirements:
+
+- Extend the existing read-only collector where additional data is needed.
 - Support multiple independently configured tailnets, with separate
   least-privilege API credentials stored outside Git.
 - Collect device identities, Tailscale addresses, DNS names, client versions,
