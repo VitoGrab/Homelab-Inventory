@@ -217,16 +217,26 @@ Design requirements:
 
 Extend guest collection so that stale or missing internal reports can be
 refreshed by temporarily starting eligible stopped VMs and system containers.
+When an exclusive resource is occupied, the workflow may also temporarily
+shut down an eligible running guest, transfer resource access by starting
+another guest, and restore the original power state after collection.
 This is a future, explicitly authorized power-management workflow, not a
 change to the current read-only discovery/collection behavior.
 
 Requirements:
 
-- Global opt-in for temporary guest starts, with per-guest opt-out and a
-  CLI opt-out for individual runs. The feature remains disabled until
-  configured. Only explicitly managed guests are eligible; pending,
-  host-only, retired, archived and explicitly excluded guests are never
-  started automatically.
+- Global opt-in for temporary guest power management, with per-guest opt-out
+  and a CLI opt-out for individual runs. The feature remains disabled until
+  configured. Once enabled, temporary starts and graceful interruption of
+  running resource blockers are permitted within the configured policy,
+  unless excluded. Provide independent per-guest exclusions for automatic
+  starts and interruptions, and a run-level option to forbid interruptions.
+  Only explicitly managed guests are eligible for internal collection;
+  pending, host-only, retired, archived and explicitly excluded guests are
+  never started automatically. Do not interrupt unmanaged or unclassified
+  resource owners unless the operator has explicitly included them in the
+  power-management policy. A protected running owner blocks the conflicting
+  collection; do not override its opt-out.
 - Configurable maximum age of the last successful internal inventory report,
   globally and optionally per guest. A missing successful report is eligible
   only under the same authorization and safety rules. Do not use the age of
@@ -234,29 +244,45 @@ Requirements:
 - Before any power action, refresh guest ownership, power state, host
   availability and applicable resource constraints. Use stable scoped guest
   IDs rather than names. Suspended, paused, locked, migrating or unknown-state
-  guests are not treated as stopped.
+  guests are not treated as stopped or safe interruption candidates.
 - Permit manually declared dependency ordering, required-running guests,
-  mutual exclusions and exclusive resource groups (e.g. GPU/PCI/USB
-  passthrough). Check live resource-group occupancy before starting each
-  guest; serialize conflicting workloads. Do not automatically stop an
-  existing running guest or start an undeclared dependency to satisfy
-  another guest. Skip and report unsatisfied dependencies, cyclic or invalid
-  declarations, or uncertain resource ownership.
-- Support a preview of the proposed start/collect/shutdown plan. Use bounded
+  mutual exclusions and exclusive resource groups (e.g. direct GPU/PCI/USB
+  passthrough). Check live resource-group occupancy before each transition;
+  serialize conflicting workloads. A running guest may be gracefully shut
+  down if it blocks an authorized stale guest and the interruption policy
+  permits it. Do not change passthrough configuration or detach a device
+  from a running guest. Wait for confirmed shutdown and resource availability
+  before starting the next guest. Manual resource declarations must account
+  for all relevant owners, including guests not selected for collection.
+- Evaluate declared dependencies and affected dependents before interrupting
+  a running guest. If additional dependent guests must be stopped, every
+  affected guest must be eligible for interruption; stop dependents before
+  their dependencies and restore in the opposite order. Do not start
+  undeclared dependencies or proceed through a dependency cycle, protected
+  guest, uncertain resource ownership or incompatible live state. Prefer
+  collecting all eligible stale guests in a resource group in one planned
+  sequence to avoid unnecessary shutdown/restart cycles.
+- Support a preview showing planned starts, interruptions, resource conflicts,
+  dependencies, collection order and restoration actions. Use bounded
   boot/readiness, collection and graceful-shutdown timeouts; reuse the
   authenticated SSH/WinRM collectors and their identity checks.
-- Track the original power state and persist an operation journal under a
-  lock. Shut down only guests started by this run, including on collection
-  failure, in reverse dependency order where applicable. Never stop guests
-  already running before the run. Reconcile interrupted runs conservatively;
-  do not force power-off by default. Report incomplete cleanup for manual
-  intervention.
+- Track original power states and persist an operation journal under a lock
+  before changing them. After collection, including failure, shut down guests
+  temporarily started by the workflow and restart guests temporarily stopped
+  by it, respecting dependencies and exclusive resources. Leave unrelated
+  running guests untouched. Recheck live state and ownership before each
+  action; do not blindly override concurrent operator changes. Reconcile
+  interrupted runs conservatively, never force power-off by default, and
+  report incomplete cleanup or failed restoration for manual intervention.
+  Restoration concerns power state, not the contents of volatile guest memory
+  or continuity of applications.
 - Preserve the last successful report if boot, collection or verification
   fails. Record collection and power-management outcomes separately.
 - Start with Proxmox QEMU/LXC; other hypervisors require explicit adapter
   support and integration validation. Add unit and deployment tests for
-  freshness thresholds, exclusions, GPU conflicts, timeouts, failure cleanup
-  and concurrent/manual power-state changes before enabling scheduled use.
+  freshness thresholds, exclusions, direct GPU conflicts with running owners,
+  dependency order, graceful shutdown failure, restoration failure, interrupted
+  runs and concurrent/manual power-state changes before enabling scheduled use.
 
 The exact YAML keys, default freshness interval, and CLI contract will be
 defined during implementation. Schedule integration follows Stage 7b.
