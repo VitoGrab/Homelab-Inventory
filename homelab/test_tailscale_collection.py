@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import subprocess
+import shlex
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -122,6 +123,89 @@ class TailscaleTests(unittest.TestCase):
         raw["CurrentTailnet"]["MagicDNSSuffix"] = "../../escape"
         with self.assertRaises(ValueError):
             ts.normalize(raw)
+
+
+    def test_merge_observations_and_conflicts(self):
+        first = ts.normalize(status())
+        other = status()
+        other["Self"]["ID"] = "node-second"
+        other["Peer"]["nodekey:excluded"]["Online"] = True
+        other["Peer"]["new-key"] = {"ID": "node-extra", "HostName": "extra"}
+        merged = ts.merge_reports({"local": first, "ssh": ts.normalize(other)})["lab.example"]
+        nodes = {d["id"]: d for d in merged["devices"]}
+        self.assertEqual(len(nodes), 5)
+        peer = nodes["node-remote"]
+        self.assertEqual(peer["seen_by"], ["local", "ssh"])
+        self.assertFalse(peer["observations"]["local"]["online"])
+        self.assertTrue(peer["observations"]["ssh"]["online"])
+        self.assertNotIn("online", peer)
+        self.assertEqual(merged["sources"]["ssh"]["observer_id"], "node-second")
+
+    def test_ssh_docker_and_separate_networks(self):
+        self.cfg.write_text(
+            "out_dir: reports\n"
+            "tailscale:\n"
+            "  sources:\n"
+            "    local: {transport: local}\n"
+            "    remote: {transport: ssh, address: nas.example, container: tailscale, "
+            "expected_magic_dns_suffix: remote.example}\n"
+        )
+        other = status()
+        other["CurrentTailnet"]["MagicDNSSuffix"] = "remote.example"
+        calls = []
+        def remote(source, command):
+            calls.append((source, shlex.split(command)))
+            return json.dumps(other)
+        with patch.object(ts, "collect", return_value=ts.normalize(status())):
+            self.assertEqual(ts.run(self.cfg, remote), 0)
+        self.assertEqual(calls[0][0]["credentials"], "LINUX")
+        self.assertEqual(calls[0][1], ["docker", "exec", "tailscale", "tailscale", "status", "--json"])
+        self.assertTrue((self.root / "reports/tailscale/remote.example.json").exists())
+        self.assertTrue((self.root / "reports/tailscale/lab.example.json").exists())
+
+    def test_local_docker(self):
+        self.cfg.write_text("tailscale: {sources: {container: {container: tailscale}}}\n")
+        _, _, sources = ts.load_config(self.cfg)
+        with patch.object(ts.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 0, json.dumps(status()), "")) as run:
+            ts.collect_source(sources["container"])
+        self.assertEqual(run.call_args.args[0],
+                         ["docker", "exec", "tailscale", "tailscale", "status", "--json"])
+
+    def test_ssh_without_docker(self):
+        self.cfg.write_text("tailscale: {sources: {remote: {transport: ssh, address: nas.example}}}\n")
+        _, _, sources = ts.load_config(self.cfg)
+        def remote(source, command):
+            self.assertEqual(command, "tailscale status --json")
+            return json.dumps(status())
+        ts.collect_source(sources["remote"], remote)
+
+    def test_failed_observer_retains_union(self):
+        self.cfg.write_text(
+            "out_dir: reports\n"
+            "tailscale: {sources: {local: {}, remote: {transport: ssh, address: nas.example}}}\n"
+        )
+        path = self.root / "reports/tailscale/lab.example.json"
+        path.parent.mkdir(parents=True)
+        path.write_text("previous")
+        def remote(source, command):
+            raise ValueError("SSH failed")
+        with patch.object(ts, "collect", return_value=ts.normalize(status())):
+            with self.assertRaisesRegex(ValueError, "existing snapshots retained"):
+                ts.run(self.cfg, remote)
+        self.assertEqual(path.read_text(), "previous")
+
+    def test_conflicting_tailnet_ids_rejected(self):
+        first, second = ts.normalize(status()), ts.normalize(status())
+        first["tailnet"]["stable_id"] = "one"
+        second["tailnet"]["stable_id"] = "two"
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            ts.merge_reports({"local": first, "remote": second})
+
+    def test_container_injection_rejected(self):
+        self.cfg.write_text('tailscale: {sources: {local: {container: "bad; echo bad"}}}\n')
+        with self.assertRaisesRegex(ValueError, "container"):
+            ts.load_config(self.cfg)
 
 
 if __name__ == "__main__":

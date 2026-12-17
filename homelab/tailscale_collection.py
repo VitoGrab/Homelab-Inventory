@@ -1,10 +1,11 @@
-"""Read-only inventory of peers visible to the local Tailscale client."""
+"""Read-only inventory from explicitly configured Tailscale observers."""
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import shlex
 import tempfile
 
 import yaml
@@ -29,7 +30,7 @@ def load_config(path):
     section = cfg.get("tailscale", {})
     if not isinstance(section, dict):
         raise ValueError("Expected tailscale mapping")
-    if set(section) - {"enabled", "out_dir", "timeout", "expected_magic_dns_suffix"}:
+    if set(section) - {"enabled", "out_dir", "timeout", "expected_magic_dns_suffix", "sources"}:
         raise ValueError("Unknown Tailscale configuration option")
     enabled = section.get("enabled", True)
     if type(enabled) is not bool:
@@ -50,7 +51,52 @@ def load_config(path):
     expected = section.get("expected_magic_dns_suffix")
     if expected is not None:
         expected = dns_suffix(expected)
-    return enabled, timeout, root, expected
+    sources = section.get("sources", {"local": {"transport": "local"}})
+    if not isinstance(sources, dict) or not sources:
+        raise ValueError("tailscale.sources must be a nonempty mapping")
+    parsed = {}
+    for name, source in sources.items():
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
+            raise ValueError("Invalid Tailscale source name")
+        if not isinstance(source, dict) or set(source) - {
+            "enabled", "transport", "address", "port", "credentials",
+            "connect_timeout", "timeout", "container", "expected_magic_dns_suffix",
+        }:
+            raise ValueError(f"{name}: invalid source configuration")
+        active = source.get("enabled", True)
+        if type(active) is not bool:
+            raise ValueError(f"{name}: enabled must be boolean")
+        transport = source.get("transport", "local")
+        if transport not in ("local", "ssh"):
+            raise ValueError(f"{name}: invalid transport")
+        item = {"enabled": active, "transport": transport}
+        for key, default, maximum in (
+            ("timeout", timeout, 120), ("connect_timeout", 5, 120),
+            ("port", 22, 65535),
+        ):
+            value = source.get(key, default)
+            if type(value) is not int or not 1 <= value <= maximum:
+                raise ValueError(f"{name}: invalid {key}")
+            item[key] = value
+        suffix = source.get("expected_magic_dns_suffix", expected)
+        item["expected_magic_dns_suffix"] = dns_suffix(suffix) if suffix is not None else None
+        container = source.get("container")
+        if container is not None:
+            if not isinstance(container, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", container):
+                raise ValueError(f"{name}: invalid container name")
+            item["container"] = container
+        if transport == "ssh":
+            address = source.get("address")
+            prefix = source.get("credentials", "LINUX")
+            if not isinstance(address, str) or not address.strip() or any(c.isspace() for c in address):
+                raise ValueError(f"{name}: missing or invalid SSH address")
+            if not isinstance(prefix, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]*", prefix):
+                raise ValueError(f"{name}: invalid credentials prefix")
+            item.update(address=address, credentials=prefix)
+        elif set(source) & {"address", "port", "credentials", "connect_timeout"}:
+            raise ValueError(f"{name}: SSH settings require SSH transport")
+        parsed[name] = item
+    return enabled, root, parsed
 
 
 # Explicit scalar/list allowlists. No node keys, users, endpoint addresses,
@@ -135,24 +181,35 @@ def normalize(raw, expected=None):
     return report
 
 
-def collect(timeout, expected=None):
+def command_for(source):
+    args = ["tailscale", "status", "--json"]
+    if source.get("container"):
+        args = ["docker", "exec", source["container"], *args]
+    return args
+
+
+def parse_status(output, expected):
+    try:
+        raw = json.loads(output)
+    except ValueError:
+        raise ValueError("Invalid Tailscale status JSON") from None
+    return normalize(raw, expected)
+
+
+def collect(timeout, expected=None, container=None):
     try:
         result = subprocess.run(
-            ["tailscale", "status", "--json"], capture_output=True,
+            command_for({"container": container}), capture_output=True,
             text=True, encoding="utf-8", timeout=timeout, check=True,
         )
     except FileNotFoundError:
-        raise ValueError("Tailscale CLI not installed or not on PATH") from None
+        raise ValueError("Required Tailscale or Docker executable not on PATH") from None
     except subprocess.TimeoutExpired:
         raise ValueError("Tailscale status timed out") from None
     except subprocess.CalledProcessError as exc:
         # Never log raw CLI output: it may contain an authentication URL.
         raise ValueError(f"Tailscale status failed (exit {exc.returncode})") from None
-    try:
-        raw = json.loads(result.stdout)
-    except ValueError:
-        raise ValueError("Invalid Tailscale status JSON") from None
-    return normalize(raw, expected)
+    return parse_status(result.stdout, expected)
 
 
 def publish(path, report):
@@ -170,15 +227,94 @@ def publish(path, report):
             os.unlink(temp)
 
 
-def run(config_path):
-    enabled, timeout, root, expected = load_config(config_path)
+def collect_source(source, remote=None):
+    expected = source["expected_magic_dns_suffix"]
+    if source["transport"] == "local":
+        if source.get("container"):
+            return collect(source["timeout"], expected, source["container"])
+        return collect(source["timeout"], expected)
+    if remote is None:
+        raise ValueError("SSH execution unavailable")
+    output = remote(source, shlex.join(command_for(source)))
+    return parse_status(output, expected)
+
+
+def merge_reports(reports):
+    """Union by observed tailnet suffix and stable node ID, not by hostname/IP."""
+    groups = {}
+    for name, report in sorted(reports.items()):
+        suffix = report["tailnet"]["magic_dns_suffix"]
+        group = groups.setdefault(suffix, [])
+        group.append((name, report))
+    merged = {}
+    for suffix, group in groups.items():
+        stable_ids = {report["tailnet"]["stable_id"] for _, report in group
+                      if report["tailnet"].get("stable_id")}
+        if len(stable_ids) > 1:
+            raise ValueError("Conflicting stable tailnet IDs for the same DNS suffix")
+        network = {"magic_dns_suffix": suffix}
+        if stable_ids:
+            network["stable_id"] = next(iter(stable_ids))
+        nodes = {}
+        sources = {}
+        for name, report in group:
+            metadata = {
+                "observer_id": report["observer_id"],
+                "collected_at": report["collected_at"],
+                "device_count": len(report["devices"]),
+            }
+            if "observer_version" in report:
+                metadata["observer_version"] = report["observer_version"]
+            if "magic_dns_enabled" in report["tailnet"]:
+                metadata["magic_dns_enabled"] = report["tailnet"]["magic_dns_enabled"]
+            sources[name] = metadata
+            for node in report["devices"]:
+                observations = nodes.setdefault(node["id"], {})
+                observations[name] = {k: v for k, v in node.items() if k != "id"}
+        devices = []
+        # Flatten only consistent identity attributes. Observer-relative status,
+        # routes and conflicting values remain exclusively in observations.
+        for identity, observations in sorted(nodes.items()):
+            device = {"id": identity, "seen_by": sorted(observations),
+                      "observations": observations}
+            for field in ("hostname", "dns_name", "os", "addresses", "tags", "created", "key_expiry"):
+                values = [obs[field] for obs in observations.values() if field in obs]
+                if values and all(value == values[0] for value in values):
+                    device[field] = values[0]
+            devices.append(device)
+        merged[suffix] = {
+            "format": "tailscale-observer-inventory-v2",
+            "collected_at": datetime.now(timezone.utc).isoformat(),
+            "coverage": "configured_observer_union",
+            "tailnet": network,
+            "sources": sources,
+            "devices": devices,
+        }
+    return merged
+
+
+def run(config_path, remote=None):
+    enabled, root, sources = load_config(config_path)
     if not enabled:
         print("Tailscale: SKIPPED — disabled in configuration")
         return 0
-    report = collect(timeout, expected)
-    # A switched local profile cannot overwrite another tailnet's snapshot.
-    # This is an observed network namespace, not a global device identity.
-    output = root / (report["tailnet"]["magic_dns_suffix"] + ".json")
-    publish(output, report)
-    print(f"Tailscale: OK — {len(report['devices'])} visible devices (including self) -> {output}")
+    reports = {}
+    for name, source in sources.items():
+        if not source["enabled"]:
+            continue
+        try:
+            reports[name] = collect_source(source, remote)
+        except (OSError, ValueError) as exc:
+            # Do not publish a smaller union when an observer has failed.
+            raise ValueError(f"{name}: {exc}; existing snapshots retained") from None
+        print(f"Tailscale/{name}: OK — {len(reports[name]['devices'])} visible devices")
+    if not reports:
+        print("Tailscale: SKIPPED — no enabled observers")
+        return 0
+    merged = merge_reports(reports)
+    for suffix, report in sorted(merged.items()):
+        output = root / (suffix + ".json")
+        publish(output, report)
+        print(f"Tailscale: OK — {len(report['devices'])} distinct devices from "
+              f"{len(report['sources'])} observers -> {output}")
     return 0

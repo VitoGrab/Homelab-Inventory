@@ -176,33 +176,29 @@ Scope and design requirements:
 
 ### Tailscale inventory integration (Stage 6, in progress)
 
-- Stage 6a: local client inventory using read-only `tailscale status --json`.
-  Implemented; deployment verification pending. See [TAILSCALE.md](TAILSCALE.md).
+- Stage 6a: local, SSH and Docker observers using read-only
+  `tailscale status --json`. Union of views by tailnet namespace and stable
+  node ID; deployment verification pending. See [TAILSCALE.md](TAILSCALE.md).
 - Stage 6b: explicit, verified identity correlation with Device Registry.
-- Stage 6c: optional administrative API and multi-tailnet enrichment, followed
-  by combined workflow validation. OAuth is not required for local collection.
+- Stage 6c: multi-observer workflow validation and integration with collection.
+  Administrative API support is deferred unless a concrete coverage gap
+  requires it.
 
-Remaining design requirements:
+Design requirements:
 
-- Extend the existing read-only collector where additional data is needed.
-- Support multiple independently configured tailnets, with separate
-  least-privilege API credentials stored outside Git.
-- Collect device identities, Tailscale addresses, DNS names, client versions,
-  authorization and key-expiry metadata, tags, routes, exit nodes, DNS settings,
-  and access policy where supported by the API and granted permissions.
-- Distinguish owned and externally shared devices where observable; do not
-  infer administrative ownership from tailnet membership. Record unsupported
-  or unavailable API data explicitly.
-- Correlate observations with the persistent device registry and SQLite state
-  store using stable Tailscale identifiers and verified host associations.
-  Do not merge records solely on hostname or IP address.
-- Keep externally administered NAS hosts eligible for SSH collection when
-  reachable and explicitly configured. Do not scan remote networks or change
-  their policies.
-- Validate read-only access, partial failures, multi-tailnet isolation,
-  repeated collection, and registry correlation before enabling scheduled
-  collection. Keep credentials, raw sensitive responses, and private network
-  configuration out of version control.
+- Devices must be visible to at least one configured authorized observer.
+  Observers may be reached over an explicitly configured SSH connection;
+  Docker execution is optional on local or remote hosts.
+- Keep observations separate where status or routes depend on the observer.
+  Do not assume complete administrative coverage, ownership or SSH reachability.
+- Keep different tailnets separate, and never merge solely by hostname or IP.
+- Preserve existing reports when an enabled observer fails. Do not modify
+  Tailscale profiles, policies, devices or credentials.
+- Correlate with the Device Registry only using stable IDs and verified host
+  associations. Keep externally administered NAS hosts eligible for SSH
+  collection when reachable and explicitly configured.
+- Keep private network metadata, credentials and raw responses out of the
+  public repository. No administrative API or OAuth credentials are required.
 
 ## Router topology and guarded discovery (Stage 3a)
 

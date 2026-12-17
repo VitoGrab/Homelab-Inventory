@@ -1,51 +1,92 @@
 # Tailscale inventory — Stage 6a
 
-Collect the network view already available to the controller's running
-Tailscale client. No extra credentials, API token, OAuth client, daemon
-configuration changes, account switching, active network scanning or
-additional Python packages are required.
+Collect the network views available to existing, authorized Tailscale clients.
+Devices must be visible to at least one configured observer under that
+client's access policy. Visibility is not proof of SSH reachability or
+administrative ownership. Do not broaden network policies merely to make
+inventory collection more comprehensive.
 
-From the tooling checkout:
+No Tailscale API token, OAuth client, daemon reconfiguration, account switching,
+active scan or additional Python package is required.
 
-```bash
-.venv/bin/python homelab/collect-inventory.py --config /path/to/private/inventory-targets.yaml collect-tailscale
+## Configuration
+
+The optional `tailscale` section in inventory-targets.yaml defaults to one local
+observer. The command is opt-in. The output defaults to the existing
+`out_dir` plus `tailscale/`. Paths are relative to the config file.
+
+```yaml
+tailscale:
+  enabled: true
+  timeout: 30
+  sources:
+    controller:
+      transport: local
+    nas:
+      transport: ssh
+      address: nas.example
+      credentials: LINUX
+    remote-container:
+      transport: ssh
+      address: docker.example
+      credentials: LINUX
+      container: tailscale
+      expected_magic_dns_suffix: other.example
+    local-container:
+      transport: local
+      container: tailscale
 ```
 
-With a submodule at `tools/`, use `tools/.venv/bin/python` and
-`tools/homelab/collect-inventory.py` instead. The standard config default
-also works when a private config is already beside the collector.
+All names above are illustrative. Configure only observers you administer
+or are authorized to query. Each source can be disabled with `enabled: false`;
+SSH options are `address`, `credentials`, `port` (22) and `connect_timeout`
+(5 seconds). A source may override the collection timeout and expected
+MagicDNS suffix. An optional global suffix guard is inherited by sources.
+SSH uses the same verified known_hosts and password credential prefixes as
+the infrastructure collector, with the existing `--env` option. Local
+sources never load SSH credentials. No sudo escalation is implemented.
+Docker access must already be authorized, and the container must be running.
+Commands are limited to `tailscale status --json` or
+`docker exec <container> tailscale status --json`. Remote output is bounded.
 
-The command is opt-in. No configuration change is needed for an existing
-config unless `tailscale.enabled` is false. It defaults to the existing
-`out_dir` plus `tailscale/`. The optional `tailscale` mapping can override
-`out_dir`, `timeout` and `expected_magic_dns_suffix`; paths are relative
-to the config file. The example disables the collector until enabled.
+From a parent checkout with the tools submodule:
 
-The result is a mode-0600 JSON snapshot named after the active MagicDNS
-suffix, with the local node and peers visible to it. Stable Tailscale node
-IDs, names, overlay addresses, OS, observed online/active status, available
-tags, routes, exit-node status, and key expiry fields are allowlisted when
-present. MagicDNS preferences and the observer's client version are recorded
-when available. Missing fields are not inferred. An unknown DNS suffix is
-not proof of administrative ownership; `share_recipient` describes a peer
-visible due to outgoing sharing, not an incoming shared machine. Peers with
-other DNS suffixes are identified as observations only. Do not equate this
-network view with an authoritative list of all registered devices.
+```bash
+tools/.venv/bin/python tools/homelab/collect-inventory.py --config config/homelab/inventory-targets.yaml --env config/homelab/.env collect-tailscale
+```
 
-A failed command, disconnected client, invalid response or unexpected
-configured DNS suffix preserves the previous snapshot. Different observed
-suffixes produce separate snapshots. No raw status, user identities, node
-keys, endpoints, authentication URLs or capability maps are saved. Reports
-still contain private network metadata and must not be published publicly.
-No registry mutations or automatic host merges occur in this stage.
+For a standalone checkout, use `.venv/bin/python homelab/collect-inventory.py`
+and your own config and env paths.
 
-The client JSON schema may change between Tailscale releases. Full ACLs,
-DNS server configuration, all registered devices and peer client versions
-may require the administrative API. Multiple tailnets require independent
-authorized sources; do not switch the local controller's active profile
-automatically.
+## Output and identity
 
-Run offline tests:
+Each observed MagicDNS suffix gets a separate mode-0600 JSON report
+(`tailscale-observer-inventory-v2`). Within that namespace, devices are
+deduplicated by stable node ID, never by hostname or IP. Conflicting available
+stable tailnet IDs for the same suffix abort collection. Each node has a
+`seen_by` list and per-source `observations`; observer-relative online/active
+status, routes, exit node selection and conflicting values remain separate.
+Consistent identity fields are also exposed at the device level. The source
+metadata identifies the observer node, timestamp and client version when
+available. Missing fields are not inferred. A shared node may be observed
+in more than one namespace; no cross-tailnet identity merge is attempted.
+
+Collection must succeed for all enabled observers before any snapshot is
+written. A failed observer does not cause a previously complete union to be
+replaced by a smaller one. Each report is atomically replaced individually;
+publishing multiple reports is not a single filesystem transaction. A
+successfully collected view may legitimately shrink with changes in visibility.
+Old reports for unobserved namespaces are not deleted automatically.
+
+No raw status, user identities, node keys, endpoints, authentication URLs
+or capability maps are saved. Reports still contain private network metadata.
+Do not publish them publicly. No Device Registry mutations occur in this stage.
+Coverage is the union of configured observer views, not an authoritative list
+of every registered device. Full policy files and DNS-server settings remain
+out of scope. An administrative API is deferred unless a demonstrated need
+justifies it.
+
+## Tests
 
 ```bash
 .venv/bin/python -m unittest discover -s homelab -p 'test_tailscale_collection.py'
@@ -54,4 +95,5 @@ Run offline tests:
 References:
 - https://tailscale.com/docs/reference/tailscale-cli#status
 - https://tailscale.com/docs/concepts/device-visibility
+- https://tailscale.com/docs/features/containers/docker/how-to/connect-docker-container
 - https://github.com/tailscale/tailscale/blob/main/ipn/ipnstate/ipnstate.go

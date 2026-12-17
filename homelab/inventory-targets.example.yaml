@@ -81,11 +81,27 @@ network:
   # only when explicitly enabling active ARP discovery.
   virtual_ips: {}
 
-# Stage 6a: collect visible peers from the controller's existing local client.
-# No OAuth, credentials, account switching or active network scan.
+# Stage 6a: collect the union of peers visible to authorized observers.
+# No API credentials, automatic account switching or active network scan.
 tailscale:
   enabled: false
   out_dir: ../reports/tailscale
   timeout: 30
-  # Optional: guard against collecting from an unintended local profile.
-  # expected_magic_dns_suffix: lab.example
+  sources:
+    controller:
+      transport: local
+    # Optional remote observer using the existing SSH credential prefix.
+    nas-client:
+      enabled: false
+      transport: ssh
+      address: 192.0.2.20
+      credentials: LINUX
+      # expected_magic_dns_suffix: lab.example
+    # Optional Tailscale instance inside an already running Docker container.
+    container-client:
+      enabled: false
+      transport: ssh
+      address: 192.0.2.30
+      credentials: LINUX
+      container: tailscale
+      # expected_magic_dns_suffix: other.example

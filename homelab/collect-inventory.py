@@ -832,6 +832,36 @@ def archive_reports(args):
         return 0
 
 
+def collect_tailscale(args):
+    # Reuse the same SSH credentials, verified host keys and bounded command
+    # runner as infrastructure discovery. Read credentials only for SSH sources.
+    secrets = None
+
+    def remote(source, command):
+        nonlocal secrets
+        if secrets is None:
+            secrets = read_secrets(args.env)
+        client = None
+        try:
+            client = open_discovery_ssh(source, secrets)
+            rc, output = run_command(client, command, source["timeout"],
+                                     max_output=32 * 1024 * 1024)
+            if rc:
+                raise ValueError(f"Remote Tailscale command failed (exit {rc})")
+            return output
+        except paramiko.BadHostKeyException:
+            raise ValueError("SSH host key mismatch") from None
+        except paramiko.AuthenticationException:
+            raise ValueError("SSH authentication failed") from None
+        except paramiko.SSHException:
+            raise ValueError("SSH connection failed; check known_hosts and connectivity") from None
+        finally:
+            if client is not None:
+                client.close()
+
+    return tailscale_collection.run(args.config, remote=remote)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=BASE / "inventory-targets.yaml")
@@ -863,7 +893,7 @@ def main():
     args = parser.parse_args()
     if args.action == "collect-tailscale":
         try:
-            return tailscale_collection.run(args.config)
+            return collect_tailscale(args)
         except (OSError, ValueError, yaml.YAMLError) as exc:
             print(f"Tailscale: ERROR — {exc}", file=sys.stderr)
             return 1
