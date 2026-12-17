@@ -1,4 +1,4 @@
-# Inventory automation — Stages 1–5
+# Inventory automation — Stages 1–6
 
 The existing Linux and Windows collectors remain unchanged. The current implementation
 checks SSH connectivity, authentication, privileges and discovers Proxmox, Unraid and TrueNAS guests. No inventory reports
@@ -138,10 +138,11 @@ LAN/router discovery, persistent device correlation, and Linux/LXC collection
 are covered by the existing stages. The remaining planned work is ordered as
 follows:
 
-1. Tailscale inventory integration (Stage 6).
+1. Tailscale inventory integration (Stage 6, completed).
 2. Remote Windows collection exclusively through WinRM (Stage 7).
-3. Notifications (Stage 8).
-4. Scheduled collection and systemd timers (Stage 9).
+3. Controlled refresh of stopped VMs and LXCs (Stage 7b).
+4. Notifications (Stage 8).
+5. Scheduled collection and systemd timers (Stage 9).
 
 Stage 5d (generic Kept collector) is implemented. Stage 5c established a separate tooling repository with generic examples and
 no private deployment history. Operators can use external configuration files;
@@ -174,23 +175,27 @@ Scope and design requirements:
 - Keep Kept as the source for physical assets, distinct from the infrastructure
   Device Registry; allow explicit cross-references in private documentation.
 
-### Tailscale inventory integration (Stage 6, in progress)
+### Tailscale inventory integration (Stage 6, completed)
 
-- Stage 6a: local, SSH and Docker observers using read-only
-  `tailscale status --json`. Union of views by tailnet namespace and stable
-  node ID; local and SSH collection and union verified on an existing deployment.
-  Docker transport still requires integration testing. See [TAILSCALE.md](TAILSCALE.md).
-- Stage 6b: optional persistent observations and operator-confirmed UUID bindings
-  implemented; authenticated Linux correlation enabled by default, with
-  `--no-tailscale` as an explicit opt-out. Local/SSH registry persistence,
-  manual binding and authenticated guest binding verified on an existing
-  deployment; native default probes verified on multiple Linux hosts. Optional
-  host-level Docker identity probes and conservative local tunnel address
-  fallback implemented, including independent numbered/custom tunnels and
-  multiple tailnet identities per logical UUID; deployment validation pending.
-- Stage 6c: multi-observer workflow validation and integration with collection.
-  Administrative API support is deferred unless a concrete coverage gap
-  requires it.
+- Stage 6a: local, SSH and optional Docker observers; deduplication by
+  namespace and stable node ID.
+- Stage 6b: optional persistent observations and operator-confirmed UUID
+  bindings; default authenticated Linux correlation with native Self.ID,
+  independent numbered/custom tunnel address matches and explicit Docker
+  fallback. `--no-tailscale` disables the host-side probe and binding.
+- Stage 6c: multi-observer workflow and Linux collection integration validated.
+  On 2026-12-17, the operator reported 62/62 infrastructure unit tests passing
+  on the tested feature revision, successful local/SSH observer collection,
+  SQLite persistence, manual and native SSH binding, successful collection
+  of all 16 selected Linux targets, and retention of existing bindings
+  including both containerized NAS deployments.
+  Docker execution and multiple independent tunnels have mock/unit coverage;
+  real multi-tunnel and Docker transport integration tests remain optional
+  follow-up validation. The final NAS output confirms retained bindings,
+  not which initial correlation method established them. Unbound identities
+  are valid and do not prevent stage closure.
+- Administrative API support remains deferred unless a concrete coverage
+  gap requires it. See [TAILSCALE.md](TAILSCALE.md).
 
 Design requirements:
 
@@ -207,6 +212,54 @@ Design requirements:
   collection when reachable and explicitly configured.
 - Keep private network metadata, credentials and raw responses out of the
   public repository. No administrative API or OAuth credentials are required.
+
+### Controlled refresh of stopped VMs and LXCs (Stage 7b, planned)
+
+Extend guest collection so that stale or missing internal reports can be
+refreshed by temporarily starting eligible stopped VMs and system containers.
+This is a future, explicitly authorized power-management workflow, not a
+change to the current read-only discovery/collection behavior.
+
+Requirements:
+
+- Global opt-in for temporary guest starts, with per-guest opt-out and a
+  CLI opt-out for individual runs. The feature remains disabled until
+  configured. Only explicitly managed guests are eligible; pending,
+  host-only, retired, archived and explicitly excluded guests are never
+  started automatically.
+- Configurable maximum age of the last successful internal inventory report,
+  globally and optionally per guest. A missing successful report is eligible
+  only under the same authorization and safety rules. Do not use the age of
+  a hypervisor discovery record as a substitute.
+- Before any power action, refresh guest ownership, power state, host
+  availability and applicable resource constraints. Use stable scoped guest
+  IDs rather than names. Suspended, paused, locked, migrating or unknown-state
+  guests are not treated as stopped.
+- Permit manually declared dependency ordering, required-running guests,
+  mutual exclusions and exclusive resource groups (e.g. GPU/PCI/USB
+  passthrough). Check live resource-group occupancy before starting each
+  guest; serialize conflicting workloads. Do not automatically stop an
+  existing running guest or start an undeclared dependency to satisfy
+  another guest. Skip and report unsatisfied dependencies, cyclic or invalid
+  declarations, or uncertain resource ownership.
+- Support a preview of the proposed start/collect/shutdown plan. Use bounded
+  boot/readiness, collection and graceful-shutdown timeouts; reuse the
+  authenticated SSH/WinRM collectors and their identity checks.
+- Track the original power state and persist an operation journal under a
+  lock. Shut down only guests started by this run, including on collection
+  failure, in reverse dependency order where applicable. Never stop guests
+  already running before the run. Reconcile interrupted runs conservatively;
+  do not force power-off by default. Report incomplete cleanup for manual
+  intervention.
+- Preserve the last successful report if boot, collection or verification
+  fails. Record collection and power-management outcomes separately.
+- Start with Proxmox QEMU/LXC; other hypervisors require explicit adapter
+  support and integration validation. Add unit and deployment tests for
+  freshness thresholds, exclusions, GPU conflicts, timeouts, failure cleanup
+  and concurrent/manual power-state changes before enabling scheduled use.
+
+The exact YAML keys, default freshness interval, and CLI contract will be
+defined during implementation. Schedule integration follows Stage 7b.
 
 ## Router topology and guarded discovery (Stage 3a)
 

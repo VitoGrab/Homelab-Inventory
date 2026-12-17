@@ -1,4 +1,4 @@
-# Tailscale inventory — Stage 6a
+# Tailscale inventory — Stage 6
 
 Collect the network views available to existing, authorized Tailscale clients.
 Devices must be visible to at least one configured observer under that
