@@ -137,8 +137,25 @@ The explicit `--tailscale` option remains supported for compatibility.
 This does not automatically run tailnet discovery or persist peer lists.
 The HAOS-specific collector is not included in this probe. Manual unbinding
 suppresses future automatic binding until the operator explicitly binds again.
-No sudo or Docker execution is added for this probe; container-only clients
-without a host CLI require an explicit operator-confirmed association.
+For a containerized client that represents the host itself (not an unrelated
+sidecar or application identity), set the exact running container name in the
+corresponding target or guest configuration:
+
+```yaml
+targets:
+  nas01:
+    # Existing SSH settings omitted.
+    tailscale_container: tailscale
+```
+
+This explicitly selects `docker exec <container> tailscale status --json`
+instead of the native CLI. If the target already uses `escalation: sudo`, the
+same configured sudo credential is reused, through stdin, not the command
+line. No automatic container discovery, new privileges or container startup
+is performed. Failed Docker probes are nonfatal. The binding evidence records
+the configured container name; the operator is responsible for confirming
+that its Tailscale identity represents the logical host. The setting is
+independent of the optional Docker observers in `tailscale.sources`.
 
 
 ## Tests

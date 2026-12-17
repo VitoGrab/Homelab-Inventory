@@ -1,6 +1,8 @@
 """Persist Tailscale observations separately from MAC-based interfaces."""
 from datetime import datetime, timezone
 import json
+import re
+import shlex
 
 import paramiko
 
@@ -95,17 +97,31 @@ def display(registry, archive):
             print(f"{suffix} / {identity} / {name} / {visible} / {status}: {key or '-'}")
 
 
-def probe_self(client, run, timeout):
+def probe_self(client, run, timeout, container=None, sudo_password=None):
     """Read only the authenticated host's own identity; never save raw output."""
     try:
-        rc, _ = run(client, "command -v tailscale >/dev/null 2>&1", min(timeout, 5),
-                    max_output=4096)
-        if rc == 1 or rc == 127:
-            return None, None  # CLI absent; normal on many hosts.
-        if rc:
-            return None, "CLI availability probe failed"
-        rc, output = run(client, "tailscale status --json", min(timeout, 30),
-                         max_output=8 * 1024 * 1024)
+        if container is not None:
+            if not isinstance(container, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", container):
+                return None, "invalid configured Tailscale container"
+            command = shlex.join(["docker", "exec", container, "tailscale", "status", "--json"])
+            if sudo_password is not None:
+                command = "sudo -S -p '' -- " + command
+                rc, output = run(client, command, min(timeout, 30), sudo_password,
+                                 max_output=8 * 1024 * 1024)
+            else:
+                rc, output = run(client, command, min(timeout, 30),
+                                 max_output=8 * 1024 * 1024)
+            if rc:
+                return None, "configured container status unavailable"
+        else:
+            rc, _ = run(client, "command -v tailscale >/dev/null 2>&1", min(timeout, 5),
+                        max_output=4096)
+            if rc == 1 or rc == 127:
+                return None, None  # CLI absent; normal on many hosts.
+            if rc:
+                return None, "CLI availability probe failed"
+            rc, output = run(client, "tailscale status --json", min(timeout, 30),
+                             max_output=8 * 1024 * 1024)
         if rc:
             return None, "client unavailable"
         if not output.strip():
@@ -124,8 +140,11 @@ def probe_self(client, run, timeout):
         if not isinstance(own, dict) or not isinstance(own.get("ID"), str) or not own["ID"].strip():
             return None, "missing self ID"
         stable = network.get("StableID")
-        return {"suffix": suffix, "id": own["ID"],
-                "stable_id": stable if isinstance(stable, str) and stable else None}, None
+        identity = {"suffix": suffix, "id": own["ID"],
+                    "stable_id": stable if isinstance(stable, str) and stable else None}
+        if container is not None:
+            identity["container"] = container
+        return identity, None
     except (OSError, ValueError, TypeError, paramiko.SSHException):
         return None, "identity probe unavailable"
 
@@ -168,4 +187,7 @@ def bind_verified(registry, archive, identity, target, macs):
                      "remote_self_id": identity["id"],
                      "guest_mac_verified": key.startswith("guest:")},
     }
+    if identity.get("container"):
+        node["binding"]["evidence"]["configured_container"] = identity["container"]
+        return "LINKED", "authenticated self ID via configured Docker container"
     return "LINKED", "authenticated self ID"

@@ -752,7 +752,13 @@ def collect_linux(args, targets, secrets):
                 ts_identity = None
                 def probe_tailscale(client, run, timeout):
                     nonlocal ts_identity
-                    ts_identity, issue = tailscale_registry.probe_self(client, run, timeout)
+                    container = target.get("tailscale_container")
+                    password = None
+                    if container is not None and target.get("escalation") == "sudo":
+                        prefix = target["credentials"]
+                        password = secrets.get(prefix + "_SUDO_PASSWORD") or secrets.get(prefix + "_PASSWORD")
+                    ts_identity, issue = tailscale_registry.probe_self(
+                        client, run, timeout, container=container, sudo_password=password)
                     if issue:
                         print(f"{key}: Tailscale SKIPPED — {issue}")
                 if collector == "haos":

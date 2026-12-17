@@ -184,7 +184,8 @@ Scope and design requirements:
   implemented; authenticated Linux correlation enabled by default, with
   `--no-tailscale` as an explicit opt-out. Local/SSH registry persistence,
   manual binding and authenticated guest binding verified on an existing
-  deployment; default-probe regression testing pending.
+  deployment; native default probes verified on multiple Linux hosts. Optional
+  host-level Docker identity probes implemented; deployment validation pending.
 - Stage 6c: multi-observer workflow validation and integration with collection.
   Administrative API support is deferred unless a concrete coverage gap
   requires it.

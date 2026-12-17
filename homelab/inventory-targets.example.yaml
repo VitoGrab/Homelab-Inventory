@@ -27,6 +27,8 @@ targets:
     escalation: sudo
     role: storage
     platform: truenas
+    # Optional: exact running container representing this host in Tailscale.
+    # tailscale_container: tailscale
 
   linux01:
     address: 192.0.2.30
