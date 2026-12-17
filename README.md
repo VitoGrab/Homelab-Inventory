@@ -24,8 +24,8 @@ Without activation, call the shared interpreter explicitly:
 ```bash
 .venv/bin/python homelab/collect-inventory.py list
 .venv/bin/python kept/kept-export.py --help
-.venv/bin/python -m unittest discover -s tools/homelab -p 'test_*.py'
-.venv/bin/python -m unittest discover -s tools/kept -p 'test_*.py'
+.venv/bin/python -m unittest discover -s homelab -p 'test_*.py'
+.venv/bin/python -m unittest discover -s kept -p 'test_*.py'
 ```
 
 ### VS Code
@@ -60,6 +60,35 @@ These are synthetic starting points, not a deployment configuration. Copy
 them only when creating a new private configuration; never replace an existing
 working configuration without reviewing the differences. Example reports are
 written to the gitignored `reports/` directory.
+
+## Using this repository as a Git submodule
+
+You can keep your private inventory in a separate repository and add this
+project as its `tools/` dependency:
+
+```bash
+git submodule add https://github.com/VitoGrab/Homelab-Inventory.git tools
+git submodule update --init --recursive
+python3 -m venv tools/.venv
+tools/.venv/bin/python -m pip install -r tools/requirements.txt
+```
+
+Keep your real configurations outside the submodule, for example in
+`config/homelab/` and `config/kept/`. Set output paths relative to their
+respective configuration files, and use an explicit credentials path for
+remote infrastructure collection:
+
+```bash
+tools/.venv/bin/python tools/homelab/collect-inventory.py --config config/homelab/inventory-targets.yaml --env config/homelab/.env list
+tools/.venv/bin/python tools/kept/kept-export.py --config config/kept/kept-targets.yaml
+```
+
+Do not commit passwords or runtime state. The infrastructure collector
+currently stores its SQLite state under `homelab/state/` inside the tooling
+checkout; preserve that directory when migrating an existing installation.
+The submodule pins a specific tools commit. To update deliberately, run
+`git submodule update --remote tools`, test the new version, then commit the
+updated submodule pointer in the parent repository.
 
 ## Files
 
@@ -218,7 +247,7 @@ Some Linux command output is embedded as YAML literal blocks for compatibility w
 - Linux reports are written with mode `0600`; Windows inherits destination directory ACLs.
 - The script needs enough permissions to query the hypervisor and Docker engine. Limited privileges produce partial results.
 - Run after major topology changes rather than on every package update. Store stable architectural decisions in Markdown and use YAML reports as evidence/snapshots.
-- Keep one current inventory per host/guest in project knowledge. Preserve dated snapshots in a private repository or local archive rather than uploading every historical snapshot to the ChatGPT project.
+- Keep one current inventory per host/guest in your private knowledge base. Preserve dated snapshots in a private repository or local archive.
 
 ## Verification
 

@@ -143,17 +143,16 @@ follows:
 3. Notifications (Stage 8).
 4. Scheduled collection and systemd timers (Stage 9).
 
-Stage 5d (generic Kept collector) is implemented. Stage 5c separated the
-tooling from private deployment configuration and history. Further development
-takes place in this repository.
+Stage 5d (generic Kept collector) is implemented. Stage 5c established a separate tooling repository with generic examples and
+no private deployment history. Operators can use external configuration files;
+full runtime-state path decoupling remains a future improvement.
 
 Full collection is planned monthly; no automatic git push.
 
 ### Generic configurable Kept collector (Stage 5d, implemented)
 
-The generic read-only collector is in `kept/`. It replaces the former
-photography-only scripts and shares `.venv` with infrastructure
-collection. Both local and remote collection use the shared environment. See `../kept/README.md` for usage.
+The generic read-only collector is in `kept/` and shares `.venv` with
+infrastructure collection. Both local and remote collection use the shared environment. See `../kept/README.md` for usage.
 
 Scope and design requirements:
 

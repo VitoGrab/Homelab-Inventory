@@ -1,9 +1,8 @@
 # Kept inventory collector
 
 Generic, read-only exports from an existing Kept PostgreSQL database running in
-Docker. The SQL uses the same tables and privacy-oriented base fields as the
-former photography exporter, which has been retired after the operator
-verified the new collector.
+Docker. The SQL exports allowlisted item metadata and configurable custom
+fields without modifying the database.
 
 ## Usage
 
