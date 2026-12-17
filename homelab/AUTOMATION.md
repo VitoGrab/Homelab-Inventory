@@ -181,8 +181,10 @@ Scope and design requirements:
   node ID; local and SSH collection and union verified on an existing deployment.
   Docker transport still requires integration testing. See [TAILSCALE.md](TAILSCALE.md).
 - Stage 6b: optional persistent observations and operator-confirmed UUID bindings
-  implemented; optional authenticated Linux correlation implemented.
-  Local/SSH registry persistence verified; automatic correlation testing pending.
+  implemented; authenticated Linux correlation enabled by default, with
+  `--no-tailscale` as an explicit opt-out. Local/SSH registry persistence,
+  manual binding and authenticated guest binding verified on an existing
+  deployment; default-probe regression testing pending.
 - Stage 6c: multi-observer workflow validation and integration with collection.
   Administrative API support is deferred unless a concrete coverage gap
   requires it.

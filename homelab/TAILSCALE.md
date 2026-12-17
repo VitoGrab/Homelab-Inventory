@@ -111,23 +111,30 @@ device UUID, not just its key. A retired, merged, archived or deleted device
 is reported as such, never silently redirected or reactivated. Missing
 observations are retained and labelled not-seen, not offline. No synthetic
 MACs, new logical devices, LAN lifecycle updates or hostname/IP-based merges
-are performed. ## Authenticated Linux correlation
+are performed.
+
+## Authenticated Linux correlation
 
 After collecting Tailscale observations with `collect-tailscale --registry`,
-add `--tailscale` to an existing `collect-linux` invocation:
+normal `collect-linux` invocations automatically probe and link Tailscale identities:
 
 ```bash
-collect-linux --host lab-pve:100 --tailscale
+collect-linux --host lab-pve:100
+collect-linux --host lab-pve:100 --no-tailscale
 ```
 
 The existing Linux collector verifies the SSH host key, checks the configured
 host identity and, for guests, verifies MAC evidence. After successfully
-validating the Linux report, it probes `tailscale status --json` over the same
+validating the Linux report, it checks `command -v tailscale` and, if present,
+probes `tailscale status --json` over the same
 authenticated session and retains only the local Self.ID and tailnet
 namespace. It can bind an already observed Tailscale identity to that logical
 device UUID. No binding is made solely from an IP or hostname match.
 Conflicting existing bindings or known MAC ownership block automatic linking;
-a missing or stopped client does not prevent the regular Linux report.
+a missing CLI is silently skipped; empty, failed, malformed or stopped client
+status is nonfatal. Use `--no-tailscale` to disable both the probe and binding.
+The explicit `--tailscale` option remains supported for compatibility.
+This does not automatically run tailnet discovery or persist peer lists.
 The HAOS-specific collector is not included in this probe. Manual unbinding
 suppresses future automatic binding until the operator explicitly binds again.
 No sudo or Docker execution is added for this probe; container-only clients

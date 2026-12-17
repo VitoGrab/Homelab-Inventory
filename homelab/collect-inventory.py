@@ -937,8 +937,12 @@ def main():
     collection = sub.add_parser("collect-linux")
     collection.add_argument("--host")
     collection.add_argument("--refresh", action="store_true")
-    collection.add_argument("--tailscale", action="store_true",
-                            help="Link an observed Tailscale self ID after verified Linux collection")
+    ts_options = collection.add_mutually_exclusive_group()
+    ts_options.add_argument("--tailscale", dest="tailscale", action="store_true",
+                            help="Link observed Tailscale self IDs (default)")
+    ts_options.add_argument("--no-tailscale", dest="tailscale", action="store_false",
+                            help="Disable the Tailscale identity probe and binding")
+    collection.set_defaults(tailscale=True)
     sub.add_parser("report-archive").add_argument("--apply", action="store_true")
     sub.add_parser("state-migrate")
     sub.add_parser("state-check")

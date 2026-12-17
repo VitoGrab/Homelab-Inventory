@@ -1,7 +1,7 @@
 """Offline tests for persistent Tailscale observations and explicit bindings."""
 import tempfile
 import json
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 import unittest
 
 import state_store
@@ -125,23 +125,43 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(len(self.reg["tailscale"]["lab.example"]["nodes"]), 2)
 
     def test_probe_uses_self_only(self):
-        run = Mock(return_value=(0, json.dumps({
+        run = Mock(side_effect=[(0, ""), (0, json.dumps({
             "BackendState": "Running",
             "CurrentTailnet": {"MagicDNSSuffix": "lab.example"},
             "Self": {"ID": "node-one", "PublicKey": "excluded"},
             "Peer": {"other": {"ID": "node-two"}},
-        })))
+        }))])
         client = object()
         identity, issue = tr.probe_self(client, run, 60)
         self.assertIsNone(issue)
         self.assertEqual(identity, {"suffix": "lab.example", "id": "node-one", "stable_id": None})
-        run.assert_called_once_with(client, "tailscale status --json", 30, max_output=8 * 1024 * 1024)
+        self.assertEqual(run.call_args_list, [
+            call(client, "command -v tailscale >/dev/null 2>&1", 5, max_output=4096),
+            call(client, "tailscale status --json", 30, max_output=8 * 1024 * 1024),
+        ])
 
     def test_probe_failure_nonfatal(self):
-        for result in ((127, ""), (0, "invalid"), (0, '{"BackendState":"Stopped"}')):
-            identity, issue = tr.probe_self(object(), Mock(return_value=result), 30)
+        for result in ((127, ""), (0, ""), (0, "invalid"), (0, '{"BackendState":"Stopped"}')):
+            identity, issue = tr.probe_self(object(), Mock(side_effect=[(0, ""), result]), 30)
             self.assertIsNone(identity)
             self.assertTrue(issue)
+
+
+    def test_absent_cli_silent_and_no_status_call(self):
+        for rc in (1, 127):
+            client = object()
+            run = Mock(return_value=(rc, ""))
+            self.assertEqual(tr.probe_self(client, run, 30), (None, None))
+            run.assert_called_once_with(client, "command -v tailscale >/dev/null 2>&1",
+                                        5, max_output=4096)
+
+    def test_failed_availability_probe_nonfatal(self):
+        client = object()
+        run = Mock(return_value=(2, ""))
+        identity, issue = tr.probe_self(client, run, 30)
+        self.assertIsNone(identity)
+        self.assertTrue(issue)
+        self.assertEqual(run.call_count, 1)
 
 
 if __name__ == "__main__":

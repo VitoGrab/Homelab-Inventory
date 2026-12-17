@@ -98,12 +98,22 @@ def display(registry, archive):
 def probe_self(client, run, timeout):
     """Read only the authenticated host's own identity; never save raw output."""
     try:
+        rc, _ = run(client, "command -v tailscale >/dev/null 2>&1", min(timeout, 5),
+                    max_output=4096)
+        if rc == 1 or rc == 127:
+            return None, None  # CLI absent; normal on many hosts.
+        if rc:
+            return None, "CLI availability probe failed"
         rc, output = run(client, "tailscale status --json", min(timeout, 30),
                          max_output=8 * 1024 * 1024)
         if rc:
             return None, "client unavailable"
+        if not output.strip():
+            return None, "empty client status"
         raw = json.loads(output)
-        if not isinstance(raw, dict) or raw.get("BackendState") != "Running":
+        if not isinstance(raw, dict):
+            return None, "invalid client status"
+        if raw.get("BackendState") != "Running":
             return None, "client not running"
         network = raw.get("CurrentTailnet") or {}
         if not isinstance(network, dict):
