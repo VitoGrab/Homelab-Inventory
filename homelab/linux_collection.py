@@ -145,7 +145,7 @@ def atomic_report(path, raw):
             os.unlink(temp)
 
 
-def collect(target, secrets, script, open_ssh, run):
+def collect(target, secrets, script, open_ssh, run, on_verified=None):
     client = open_ssh(target, secrets)
     timeout = float(target.get("command_timeout", 30))
     report_timeout = float(target.get("collection_timeout", max(180, timeout)))
@@ -204,6 +204,8 @@ def collect(target, secrets, script, open_ssh, run):
             source = target["parent_host_source"]
             raw = raw.replace("deployment:\n", f'deployment:\n  parent_host_source: "{source}"\n', 1)
             report["deployment"]["parent_host_source"] = source
+        if on_verified is not None:
+            on_verified(client, run, timeout)
         return raw, report, macs
     finally:
         if remote:

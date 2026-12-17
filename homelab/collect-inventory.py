@@ -749,10 +749,18 @@ def collect_linux(args, targets, secrets):
                 continue
             try:
                 collector = target.get("collector", "linux")
+                ts_identity = None
+                def probe_tailscale(client, run, timeout):
+                    nonlocal ts_identity
+                    ts_identity, issue = tailscale_registry.probe_self(client, run, timeout)
+                    if issue:
+                        print(f"{key}: Tailscale SKIPPED — {issue}")
                 if collector == "haos":
                     raw, report, macs = haos_collection.collect(target, secrets, open_discovery_ssh, run_command)
                 elif collector == "linux":
-                    raw, report, macs = linux_collection.collect(target, secrets, BASE / "homelab-inventory-linux.sh", open_discovery_ssh, run_command)
+                    raw, report, macs = linux_collection.collect(
+                        target, secrets, BASE / "homelab-inventory-linux.sh", open_discovery_ssh, run_command,
+                        on_verified=probe_tailscale if args.tailscale else None)
                 else:
                     raise ValueError("Unsupported collector: " + str(collector))
                 path = linux_collection.report_path(root, target, report)
@@ -770,6 +778,10 @@ def collect_linux(args, targets, secrets):
                         if not isinstance(old, dict) or old.get("hostname") != report["hostname"] or old.get("platform") != report["platform"]:
                             raise ValueError("Existing report identity mismatch")
                     linux_collection.atomic_report(path, raw)
+                    if ts_identity is not None:
+                        ts_status, ts_detail = tailscale_registry.bind_verified(
+                            registry, archive, ts_identity, target, macs)
+                        print(f"{key}: Tailscale {ts_status} — {ts_detail}")
                     linux_collection.correlate_host(registry, target, macs)
                     if key in registry["devices"]:
                         registry["devices"][key]["report_path"] = str(path)
@@ -925,6 +937,8 @@ def main():
     collection = sub.add_parser("collect-linux")
     collection.add_argument("--host")
     collection.add_argument("--refresh", action="store_true")
+    collection.add_argument("--tailscale", action="store_true",
+                            help="Link an observed Tailscale self ID after verified Linux collection")
     sub.add_parser("report-archive").add_argument("--apply", action="store_true")
     sub.add_parser("state-migrate")
     sub.add_parser("state-check")

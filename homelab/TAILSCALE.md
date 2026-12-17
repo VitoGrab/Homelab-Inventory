@@ -111,8 +111,28 @@ device UUID, not just its key. A retired, merged, archived or deleted device
 is reported as such, never silently redirected or reactivated. Missing
 observations are retained and labelled not-seen, not offline. No synthetic
 MACs, new logical devices, LAN lifecycle updates or hostname/IP-based merges
-are performed. Automatic evidence-based association during authenticated
-host collection is deferred to the next step.
+are performed. ## Authenticated Linux correlation
+
+After collecting Tailscale observations with `collect-tailscale --registry`,
+add `--tailscale` to an existing `collect-linux` invocation:
+
+```bash
+collect-linux --host lab-pve:100 --tailscale
+```
+
+The existing Linux collector verifies the SSH host key, checks the configured
+host identity and, for guests, verifies MAC evidence. After successfully
+validating the Linux report, it probes `tailscale status --json` over the same
+authenticated session and retains only the local Self.ID and tailnet
+namespace. It can bind an already observed Tailscale identity to that logical
+device UUID. No binding is made solely from an IP or hostname match.
+Conflicting existing bindings or known MAC ownership block automatic linking;
+a missing or stopped client does not prevent the regular Linux report.
+The HAOS-specific collector is not included in this probe. Manual unbinding
+suppresses future automatic binding until the operator explicitly binds again.
+No sudo or Docker execution is added for this probe; container-only clients
+without a host CLI require an explicit operator-confirmed association.
+
 
 ## Tests
 

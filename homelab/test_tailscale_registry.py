@@ -1,5 +1,7 @@
 """Offline tests for persistent Tailscale observations and explicit bindings."""
 import tempfile
+import json
+from unittest.mock import Mock
 import unittest
 
 import state_store
@@ -73,6 +75,73 @@ class RegistryTests(unittest.TestCase):
         tr.unbind(self.reg, "lab.example", "node-one")
         self.assertEqual(tr.resolve(self.reg, self.arc, tr.get_node(
             self.reg, "lab.example", "node-one")), ("unbound", None))
+
+
+    def test_verified_self_binding(self):
+        target = {"key": "target:host"}
+        identity = {"suffix": "lab.example", "id": "node-one"}
+        status, _ = tr.bind_verified(self.reg, self.arc, identity, target, set())
+        self.assertEqual(status, "LINKED")
+        node = tr.get_node(self.reg, "lab.example", "node-one")
+        self.assertEqual(node["binding"]["method"], "verified_ssh_inventory")
+        self.assertEqual(tr.resolve(self.reg, self.arc, node), ("linked", "target:host"))
+
+    def test_verified_binding_never_overwrites(self):
+        tr.bind(self.reg, self.arc, "lab.example", "node-one", "target:other")
+        status, _ = tr.bind_verified(self.reg, self.arc,
+                                     {"suffix": "lab.example", "id": "node-one"},
+                                     {"key": "target:host"}, set())
+        self.assertEqual(status, "CONFLICT")
+        node = tr.get_node(self.reg, "lab.example", "node-one")
+        self.assertEqual(tr.resolve(self.reg, self.arc, node), ("linked", "target:other"))
+
+    def test_unbind_suppresses_automatic_rebinding(self):
+        tr.unbind(self.reg, "lab.example", "node-one")
+        status, _ = tr.bind_verified(self.reg, self.arc,
+                                     {"suffix": "lab.example", "id": "node-one"},
+                                     {"key": "target:host"}, set())
+        self.assertEqual(status, "SKIPPED")
+        tr.bind(self.reg, self.arc, "lab.example", "node-one", "target:host")
+        self.assertNotIn("auto_bind_disabled", tr.get_node(self.reg, "lab.example", "node-one"))
+
+    def test_guest_requires_expected_mac(self):
+        self.reg["devices"]["guest:lab:100"] = {"id": "uuid-guest", "kind": "guest"}
+        target = {"key": "guest:lab:100", "expected_macs": {"00:11:22:33:44:55"}}
+        identity = {"suffix": "lab.example", "id": "node-one"}
+        self.assertEqual(tr.bind_verified(self.reg, self.arc, identity, target, set())[0], "CONFLICT")
+        self.assertEqual(tr.bind_verified(self.reg, self.arc, identity, target,
+                                         {"00:11:22:33:44:55"})[0], "LINKED")
+
+    def test_conflicting_mac(self):
+        self.reg["interfaces"]["00:11:22:33:44:55"] = {"device_ref": "target:other"}
+        self.assertEqual(tr.bind_verified(
+            self.reg, self.arc, {"suffix": "lab.example", "id": "node-one"},
+            {"key": "target:host"}, {"00:11:22:33:44:55"})[0], "CONFLICT")
+
+    def test_unknown_node_not_created(self):
+        self.assertEqual(tr.bind_verified(
+            self.reg, self.arc, {"suffix": "lab.example", "id": "unknown"},
+            {"key": "target:host"}, set())[0], "SKIPPED")
+        self.assertEqual(len(self.reg["tailscale"]["lab.example"]["nodes"]), 2)
+
+    def test_probe_uses_self_only(self):
+        run = Mock(return_value=(0, json.dumps({
+            "BackendState": "Running",
+            "CurrentTailnet": {"MagicDNSSuffix": "lab.example"},
+            "Self": {"ID": "node-one", "PublicKey": "excluded"},
+            "Peer": {"other": {"ID": "node-two"}},
+        })))
+        client = object()
+        identity, issue = tr.probe_self(client, run, 60)
+        self.assertIsNone(issue)
+        self.assertEqual(identity, {"suffix": "lab.example", "id": "node-one", "stable_id": None})
+        run.assert_called_once_with(client, "tailscale status --json", 30, max_output=8 * 1024 * 1024)
+
+    def test_probe_failure_nonfatal(self):
+        for result in ((127, ""), (0, "invalid"), (0, '{"BackendState":"Stopped"}')):
+            identity, issue = tr.probe_self(object(), Mock(return_value=result), 30)
+            self.assertIsNone(identity)
+            self.assertTrue(issue)
 
 
 if __name__ == "__main__":
