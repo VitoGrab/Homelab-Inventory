@@ -131,20 +131,34 @@ authenticated session and retains only the local Self.ID and tailnet
 namespace. It can bind an already observed Tailscale identity to that logical
 device UUID. No binding is made solely from DNS, ARP or hostname matches.
 
-If the native identity is unavailable, the authenticated SSH session reads
-`ip -j address show`. Only global local addresses on an active standard
-`tailscale0` point-to-point, no-ARP interface are considered, within
-`100.64.0.0/10` and `fd7a:115c:a1e0::/48`. All detected addresses must match
-one currently visible node across all stored namespaces, with consistent
-observer views and an observation no older than one hour. Recheck under the
-registry lock before binding. One address is sufficient when only one is
-present; divergent IPv4/IPv6, duplicate addresses, or stale data prevent
-address-based binding. A stopped native daemon is not used for this fallback.
-The UUID binding records `verified_ssh_tunnel_addresses`, the local interface,
-addresses and matched observation timestamp, rather than claiming a Self.ID
-probe. This is weaker evidence than direct Self.ID and requires a fresh
-`collect-tailscale --registry` before collection. It does not work with
-userspace-only networking or a nonstandard tunnel name.
+The authenticated SSH session also reads `ip -j address show`, even when
+the native Self.ID was resolved. Global local overlay addresses on active
+point-to-point, no-ARP interfaces named `tailscale0`, `tailscale1`, etc.
+are considered within `100.64.0.0/10` and `fd7a:115c:a1e0::/48`.
+Optional exact custom interface names can be added per target or guest:
+
+```yaml
+tailscale_interfaces: [ts-custom]
+```
+
+All addresses on each interface must match one currently visible node across
+all stored namespaces, with consistent observer views and an observation no
+older than one hour. Recheck under the registry lock before binding.
+Divergent IPv4/IPv6, duplicate addresses, or stale data prevent binding for
+that interface only; other interfaces are processed independently.
+One address is sufficient when only one is present. If the native daemon is
+stopped, skip the default tailscale0 address fallback but consider independent
+numbered/custom tunnels. The same logical device UUID may be associated with
+multiple distinct namespace/node ID pairs. Repeated evidence for the same
+pair is deduplicated and direct Self.ID evidence takes priority.
+
+The UUID binding records `verified_ssh_tunnel_addresses`, the actual local
+interface name, addresses and matched observation timestamp rather than
+claiming a Self.ID probe. This is weaker evidence than direct Self.ID and
+requires a fresh `collect-tailscale --registry`. Userspace-only networking
+cannot be detected by the interface probe. Each tailnet must already be
+observed by a configured collector; no daemon socket discovery or account
+switching is attempted.
 Conflicting existing bindings or known MAC ownership block automatic linking;
 a missing CLI is silently skipped; empty, failed, malformed or stopped client
 status is nonfatal. Use `--no-tailscale` to disable both the probe and binding.
@@ -163,10 +177,10 @@ targets:
     tailscale_container: tailscale
 ```
 
-If neither the native Self.ID nor the local tunnel address fallback resolves
-a node, this permits `docker exec <container> tailscale status --json` as a
-third option. A direct Docker Self.ID is stronger than an unresolved address
-match. If the target already uses `escalation: sudo`, the
+When no identity is resolved, or an additional tunnel remains unresolved,
+this permits `docker exec <container> tailscale status --json` as a
+fallback. A direct Docker Self.ID takes precedence for the same node and
+independent interface matches are retained. If the target already uses `escalation: sudo`, the
 same configured sudo credential is reused, through stdin, not the command
 line. No automatic container discovery, new privileges or container startup
 is performed. Failed Docker probes are nonfatal. The binding evidence records

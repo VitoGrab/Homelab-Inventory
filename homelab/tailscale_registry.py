@@ -164,20 +164,42 @@ def overlay_address(value):
     return str(addr) if any(addr in net for net in TAILSCALE_RANGES) else None
 
 
-def local_tunnel_addresses(raw):
-    """Accept local host addresses only, on the standard active TUN interface."""
+def configured_interfaces(extra):
+    """Additional exact Linux interface names; standard names are always allowed."""
+    if extra is None:
+        return set()
+    if not isinstance(extra, list) or any(
+        not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,14}", name)
+        for name in extra
+    ):
+        raise ValueError("tailscale_interfaces must be a list of valid interface names")
+    return set(extra)
+
+
+def local_tunnel_addresses(raw, extra_interfaces=None):
+    """Keep local overlay addresses grouped by active TUN interface."""
     if not isinstance(raw, list):
         raise ValueError("Invalid interface list")
-    result = set()
+    extra = configured_interfaces(extra_interfaces)
+    result = {}
     for iface in raw:
-        if not isinstance(iface, dict) or iface.get("ifname") != "tailscale0":
+        if not isinstance(iface, dict):
+            continue
+        name = iface.get("ifname")
+        if not isinstance(name, str) or not (
+            re.fullmatch(r"tailscale[0-9]+", name) or name in extra
+        ):
             continue
         flags = iface.get("flags")
         if not isinstance(flags, list) or not {"UP", "POINTOPOINT", "NOARP"}.issubset(flags):
             continue
         if iface.get("link_type") not in (None, "none"):
             continue
-        for row in iface.get("addr_info", []):
+        addresses = iface.get("addr_info")
+        if not isinstance(addresses, list):
+            continue
+        found = set()
+        for row in addresses:
             if not isinstance(row, dict) or row.get("scope") != "global":
                 continue
             if row.get("family") not in ("inet", "inet6"):
@@ -186,19 +208,23 @@ def local_tunnel_addresses(raw):
                 continue
             addr = overlay_address(row.get("local"))
             if addr and ((row["family"] == "inet") == (":" not in addr)):
-                result.add(addr)
-    return sorted(result)
+                found.add(addr)
+        if found:
+            result.setdefault(name, set()).update(found)
+    return {name: sorted(values) for name, values in sorted(result.items())}
 
 
-def probe_addresses(client, run, timeout):
+def probe_addresses(client, run, timeout, extra_interfaces=None):
     try:
+        # Validate before issuing the read-only remote command.
+        configured_interfaces(extra_interfaces)
         rc, output = run(client, "ip -j address show", min(timeout, 10),
                          max_output=2 * 1024 * 1024)
         if rc or not output.strip():
-            return [], "local interface probe unavailable"
-        return local_tunnel_addresses(json.loads(output)), None
+            return {}, "local interface probe unavailable"
+        return local_tunnel_addresses(json.loads(output), extra_interfaces), None
     except (OSError, ValueError, TypeError, paramiko.SSHException):
-        return [], "local interface probe unavailable"
+        return {}, "local interface probe unavailable"
 
 
 def address_set(values):
@@ -207,7 +233,7 @@ def address_set(values):
     return {addr for value in values if (addr := overlay_address(value)) is not None}
 
 
-def match_addresses(registry, addresses, now=None):
+def match_addresses(registry, addresses, now=None, interface="tailscale0"):
     """Resolve all local tunnel addresses to exactly one freshly observed node.
 
     Examine all namespaces and reject contradictory observer views. Never use
@@ -247,7 +273,53 @@ def match_addresses(registry, addresses, now=None):
     if not 0 <= age <= ADDRESS_MAX_AGE_SECONDS:
         return None, "tailnet observation too old; refresh collect-tailscale --registry"
     return {"suffix": suffix, "id": identity, "stable_id": net.get("stable_id"),
-            "local_addresses": sorted(local)}, None
+            "local_interface": interface, "local_addresses": sorted(local)}, None
+
+
+
+def resolve_host_identities(registry, direct, tunnels, now=None):
+    """Resolve each tunnel independently; direct Self.ID wins for the same node."""
+    found = {}
+    issues = []
+    for identity in direct:
+        found.setdefault((identity["suffix"], identity["id"]), identity)
+    for name, addresses in sorted(tunnels.items()):
+        identity, issue = match_addresses(registry, addresses, now=now, interface=name)
+        if identity:
+            found.setdefault((identity["suffix"], identity["id"]), identity)
+        elif issue:
+            issues.append((name, issue))
+    return list(found.values()), issues
+
+
+def probe_host(client, run, timeout, registry, target, sudo_password=None):
+    """Probe all host tunnels even when the primary native Self.ID is known."""
+    direct = []
+    issues = []
+    native, native_issue = probe_self(client, run, timeout)
+    if native is not None:
+        direct.append(native)
+    elif native_issue:
+        issues.append(("native", native_issue))
+    tunnels, address_issue = probe_addresses(
+        client, run, timeout, target.get("tailscale_interfaces"))
+    if address_issue:
+        issues.append(("interfaces", address_issue))
+    if native_issue == "client not running":
+        # Retain the previous stopped-daemon guard for the default tunnel;
+        # numbered/custom additional tunnels can belong to independent clients.
+        tunnels.pop("tailscale0", None)
+    matched, unresolved = resolve_host_identities(registry, direct, tunnels)
+    container = target.get("tailscale_container")
+    if container is not None and (not matched or unresolved):
+        docker, docker_issue = probe_self(
+            client, run, timeout, container=container, sudo_password=sudo_password)
+        if docker is not None:
+            direct.append(docker)
+        elif docker_issue:
+            issues.append(("docker", docker_issue))
+    # Resolve again under the registry lock using the freshest stored snapshot.
+    return direct, tunnels, issues
 
 
 def bind_verified(registry, archive, identity, target, macs):
@@ -290,9 +362,9 @@ def bind_verified(registry, archive, identity, target, macs):
     }
     evidence = node["binding"]["evidence"]
     if via_addresses:
-        evidence.update(local_interface="tailscale0", local_addresses=identity["local_addresses"],
+        evidence.update(local_interface=identity["local_interface"], local_addresses=identity["local_addresses"],
                         matched_observation_at=node["last_seen"])
-        return "LINKED", "authenticated local tunnel addresses"
+        return "LINKED", f"authenticated local tunnel addresses ({identity['local_interface']})"
     evidence["remote_self_id"] = identity["id"]
     if identity.get("container"):
         node["binding"]["evidence"]["configured_container"] = identity["container"]

@@ -749,37 +749,17 @@ def collect_linux(args, targets, secrets):
                 continue
             try:
                 collector = target.get("collector", "linux")
-                ts_identity = None
-                ts_addresses = []
+                ts_direct, ts_tunnels = [], {}
                 def probe_tailscale(client, run, timeout):
-                    nonlocal ts_identity, ts_addresses
-                    ts_identity, issue = tailscale_registry.probe_self(client, run, timeout)
-                    if ts_identity is not None:
-                        return
-                    # A stopped native daemon is not positive tunnel evidence.
-                    if issue != "client not running":
-                        ts_addresses, address_issue = tailscale_registry.probe_addresses(
-                            client, run, timeout)
-                        if ts_addresses:
-                            candidate, _ = tailscale_registry.match_addresses(registry, ts_addresses)
-                            if candidate is not None:
-                                return  # Re-resolve against current state under the registry lock.
-                        elif address_issue and not issue:
-                            issue = address_issue
-                    container = target.get("tailscale_container")
-                    if container is not None:
-                        password = None
-                        if target.get("escalation") == "sudo":
-                            prefix = target["credentials"]
-                            password = secrets.get(prefix + "_SUDO_PASSWORD") or secrets.get(prefix + "_PASSWORD")
-                        ts_identity, docker_issue = tailscale_registry.probe_self(
-                            client, run, timeout, container=container, sudo_password=password)
-                        if ts_identity is not None:
-                            ts_addresses = []
-                            return
-                        issue = docker_issue or issue
-                    if issue and not ts_addresses:
-                        print(f"{key}: Tailscale SKIPPED — {issue}")
+                    nonlocal ts_direct, ts_tunnels
+                    password = None
+                    if target.get("tailscale_container") is not None and target.get("escalation") == "sudo":
+                        prefix = target["credentials"]
+                        password = secrets.get(prefix + "_SUDO_PASSWORD") or secrets.get(prefix + "_PASSWORD")
+                    ts_direct, ts_tunnels, issues = tailscale_registry.probe_host(
+                        client, run, timeout, registry, target, sudo_password=password)
+                    for source, issue in issues:
+                        print(f"{key}: Tailscale {source} SKIPPED — {issue}")
                 if collector == "haos":
                     raw, report, macs = haos_collection.collect(target, secrets, open_discovery_ssh, run_command)
                 elif collector == "linux":
@@ -803,14 +783,15 @@ def collect_linux(args, targets, secrets):
                         if not isinstance(old, dict) or old.get("hostname") != report["hostname"] or old.get("platform") != report["platform"]:
                             raise ValueError("Existing report identity mismatch")
                     linux_collection.atomic_report(path, raw)
-                    if ts_identity is None and ts_addresses:
-                        ts_identity, address_issue = tailscale_registry.match_addresses(registry, ts_addresses)
-                        if address_issue:
-                            print(f"{key}: Tailscale SKIPPED — {address_issue}")
-                    if ts_identity is not None:
+                    ts_identities, ts_issues = tailscale_registry.resolve_host_identities(
+                        registry, ts_direct, ts_tunnels)
+                    for interface, issue in ts_issues:
+                        print(f"{key}: Tailscale {interface} SKIPPED — {issue}")
+                    for identity in ts_identities:
                         ts_status, ts_detail = tailscale_registry.bind_verified(
-                            registry, archive, ts_identity, target, macs)
-                        print(f"{key}: Tailscale {ts_status} — {ts_detail}")
+                            registry, archive, identity, target, macs)
+                        namespace = f"{identity['suffix']}/{identity['id']}"
+                        print(f"{key}: Tailscale {ts_status} — {ts_detail} [{namespace}]")
                     linux_collection.correlate_host(registry, target, macs)
                     if key in registry["devices"]:
                         registry["devices"][key]["report_path"] = str(path)

@@ -186,7 +186,8 @@ Scope and design requirements:
   manual binding and authenticated guest binding verified on an existing
   deployment; native default probes verified on multiple Linux hosts. Optional
   host-level Docker identity probes and conservative local tunnel address
-  fallback implemented; deployment validation pending.
+  fallback implemented, including independent numbered/custom tunnels and
+  multiple tailnet identities per logical UUID; deployment validation pending.
 - Stage 6c: multi-observer workflow validation and integration with collection.
   Administrative API support is deferred unless a concrete coverage gap
   requires it.

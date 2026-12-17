@@ -29,6 +29,9 @@ targets:
     platform: truenas
     # Optional: exact running container representing this host in Tailscale.
     # tailscale_container: tailscale
+    # Optional additional exact TUN interface names; tailscale0, tailscale1, ...
+    # are detected automatically. Only list interfaces representing this host.
+    # tailscale_interfaces: [ts-custom]
 
   linux01:
     address: 192.0.2.30
