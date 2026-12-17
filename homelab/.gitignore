@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+.venv/
+state/
+logs/
+snapshots/
+__pycache__/
+*.pyc
+
+inventory-targets.yaml

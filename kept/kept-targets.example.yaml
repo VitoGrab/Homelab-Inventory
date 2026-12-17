@@ -1,0 +1,76 @@
+# Example Kept inventory for computer equipment and spare parts.
+# Replace the database container and account with your actual values.
+# localhost runs Docker locally; for a remote host use its SSH address.
+server:
+  address: localhost
+  port: 22
+  credentials: LINUX
+  env_file: ../homelab/.env
+  connect_timeout: 5
+
+connection:
+  container: kept-db
+  database: kept
+  username: kept_reader
+  timeout: 120
+
+# Field mappings are output alias: Kept custom-field key.
+# These keys are illustrative, not built-in Kept field definitions.
+# Adjust them to your item types. Missing custom fields are omitted.
+# Notes are disabled unless explicitly needed.
+profiles:
+  storage:
+    include_notes: false
+    fields:
+      capacity: capacity
+      interface: interface
+      form_factor: form_factor
+      drive_type: drive_type
+
+  memory:
+    include_notes: false
+    fields:
+      capacity: capacity
+      memory_type: memory_type
+      speed: speed
+      form_factor: form_factor
+
+  components:
+    include_notes: false
+    fields:
+      component_type: component_type
+      interface: interface
+      socket: socket
+      form_factor: form_factor
+      power_rating: power_rating
+
+  networking:
+    include_notes: false
+    fields:
+      port_count: port_count
+      link_speed: link_speed
+      poe: poe
+
+# Tags must already exist in Kept; matching is exact and case-sensitive.
+# Each output is local to the collector and relative to this YAML file.
+# Multi-tag items retain the same Kept ID in every matching export.
+exports:
+  - tag: Storage Drives
+    output: ../reports/kept/storage-drives.json
+    profile: storage
+
+  - tag: RAM
+    output: ../reports/kept/memory.json
+    profile: memory
+
+  - tag: Spare Components
+    output: ../reports/kept/spare-components.json
+    profile: components
+
+  - tag: Networking
+    output: ../reports/kept/networking.json
+    profile: networking
+
+  - tag: Cables and Adapters
+    output: ../reports/kept/cables-and-adapters.json
+    profile: default

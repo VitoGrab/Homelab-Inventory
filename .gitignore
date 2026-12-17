@@ -221,3 +221,17 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Private deployment files and generated inventories
+.env.*
+!.env.example
+inventory-targets.yaml
+kept-targets.yaml
+state/
+logs/
+snapshots/
+/reports/
+*.pem
+*.key
+secrets/
+credentials/

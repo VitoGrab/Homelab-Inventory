@@ -1,0 +1,82 @@
+# Example topology: one Proxmox node, a NAS, a Linux server, a router
+# and a Windows workstation. All addresses are fictional (RFC 5737).
+# Replace addresses, hostnames, VM IDs and credentials before enabling targets.
+# Relative paths are resolved from this configuration file.
+out_dir: ../reports/infrastructure
+
+defaults:
+  credentials: LINUX
+  port: 22
+  escalation: none
+  connect_timeout: 5
+  command_timeout: 30
+  transport: ssh
+  enabled: false
+
+targets:
+  # The target key must match the actual Proxmox node name.
+  pve01:
+    address: 192.0.2.10
+    role: hypervisor
+    platform: proxmox
+    scope: lab-pve
+
+  nas01:
+    address: 192.0.2.20
+    credentials: TRUENAS
+    escalation: sudo
+    role: storage
+    platform: truenas
+
+  linux01:
+    address: 192.0.2.30
+    role: server
+    platform: debian
+
+  router01:
+    address: 192.0.2.1
+    credentials: OPENWRT
+    role: router
+    platform: openwrt
+    discovery:
+      # Verify guest isolation and actual LAN interfaces before setting true.
+      guest_isolation_verified: false
+      lan_bridge: br-lan
+      wifi_interfaces: []
+
+  # Reserved for the future WinRM adapter; remote Windows collection is not
+  # implemented yet. The standalone PowerShell collector is available.
+  desktop01:
+    address: 192.0.2.40
+    credentials: WINDOWS
+    transport: winrm
+    role: workstation
+
+# Guest keys are <hypervisor scope>:<VMID> for Proxmox.
+# Use managed only for guests explicitly approved for internal collection.
+guests:
+  lab-pve:100:
+    name: dns01
+    address: 192.0.2.50
+    policy: managed
+    enabled: false
+
+  lab-pve:101:
+    name: apps01
+    address: 192.0.2.51
+    policy: managed
+    enabled: false
+
+  lab-pve:200:
+    name: test-vm
+    policy: host-only
+
+network:
+  subnets:
+    - 192.0.2.0/24
+  include_guest_networks: false
+  scan_enabled: false
+  guest_isolation_verified: false
+  # Set scan_interface to the verified collector-side LAN interface
+  # only when explicitly enabling active ARP discovery.
+  virtual_ips: {}

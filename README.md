@@ -1,2 +1,225 @@
-# Homelab-Inventory
-Collection of tools to grab information of your Homelab and/or any other hobby to keep it organized or as a reference for discussions with LLMs
+# Homelab Inventory
+
+Read-only inventory scripts for **Unraid**, **TrueNAS SCALE**, **Proxmox VE**, **Debian**, and **Windows 10/11/Server**. Reports use YAML and are intended as inputs to a stable, human-maintained architecture knowledge base.
+
+## Shared Python environment
+
+The infrastructure and Kept collectors use one virtual environment at
+`.venv`. From the repository root:
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+source .venv/bin/activate
+```
+
+The dependency list in `requirements.txt` is canonical. Per-collector
+requirements files forward to it for compatibility. Keep credentials and state
+in their existing locations. Virtual environments are local and gitignored;
+do not copy or move an existing venv. After verifying the new interpreter and
+both collectors, the old per-tool venv directories can be removed manually.
+
+Without activation, call the shared interpreter explicitly:
+
+```bash
+.venv/bin/python homelab/collect-inventory.py list
+.venv/bin/python kept/kept-export.py --help
+.venv/bin/python -m unittest discover -s tools/homelab -p 'test_*.py'
+.venv/bin/python -m unittest discover -s tools/kept -p 'test_*.py'
+```
+
+### VS Code
+
+Open the repository root as the workspace (on the remote host when using
+Remote SSH or VS Code Server). Install the Python extension in that environment.
+The tracked `.vscode/settings.json` declares the shared interpreter as the
+workspace default and restricts Python environment discovery to the shared venv.
+
+If the workspace previously selected another interpreter, run
+**Python: Select Interpreter** and explicitly select
+`.venv/bin/python`. A changed default does not replace a previously
+saved selection. In user/remote settings, ensure Python Environments:
+Terminal Auto Activation Type is `command` (or `shellStartup` if preferred).
+Close old integrated terminals and open a new one; existing terminal sessions
+do not automatically switch environment when changing projects.
+
+Confirm with `python -c "import sys; print(sys.executable)"` and
+`echo "$VIRTUAL_ENV"`. Other projects retain their own interpreter settings.
+
+## Example configurations
+
+- [Infrastructure targets](homelab/inventory-targets.example.yaml):
+  a small Proxmox-based lab, NAS, Linux server, router and planned Windows
+  collection. All example targets and active network scans are disabled.
+- [SSH credentials](homelab/.env.example): shared template with empty passwords.
+- [Kept targets](kept/kept-targets.example.yaml): local or remote database
+  collection, with separate reports for drives, RAM, spare components,
+  networking equipment, and cables/adapters.
+
+These are synthetic starting points, not a deployment configuration. Copy
+them only when creating a new private configuration; never replace an existing
+working configuration without reviewing the differences. Example reports are
+written to the gitignored `reports/` directory.
+
+## Files
+
+- [`kept/`](kept/README.md): configurable read-only Kept inventory collector for local or remote PostgreSQL exports.
+
+- `homelab/homelab-inventory-linux.sh`: Bash collector for Unraid, TrueNAS SCALE, Proxmox VE, and Debian, including guest systems.
+- `homelab/homelab-inventory-windows.ps1`: PowerShell collector for Windows desktops, servers, and Hyper-V hosts/guests.
+- `homelab/HOST_NOTES_TEMPLATE.md`: Manual context for each host: ownership, role, dependencies, backups, limitations, and decisions.
+
+No additional packages are installed, no services are restarted, and no infrastructure settings are changed. Only the requested output file is written.
+
+## Where to run the collectors
+
+**Run the collector on every hypervisor/storage host AND inside every VM and native LXC system container you want documented.**
+
+- **On a hypervisor:** discovers allocated CPU/RAM, virtual disks, bridges, mount points, autostart, and passthrough where the platform exposes them.
+- **Inside a guest:** discovers its services, network configuration, mount points, and any Docker engine running there.
+- **On a Docker host:** discovers all containers, including stopped ones, through the host Docker engine. Do not run the collector inside every individual Docker container.
+
+For an accurate topology, supply the parent host and machine ID when scanning each guest. The guest's `deployment.parent_host` and `deployment.instance_id` match its host-level entry.
+
+Example:
+
+```bash
+# Proxmox host
+sudo bash ./homelab-inventory-linux.sh --out-dir ./reports
+
+# Debian VM 102 hosted on pve01
+sudo bash ./homelab-inventory-linux.sh --out-dir ./reports --parent-host pve01 --instance-id 102
+
+# LXC 201 hosted on pve01
+sudo bash ./homelab-inventory-linux.sh --out-dir ./reports --parent-host pve01 --instance-id 201
+
+# Unraid root shell
+bash ./homelab-inventory-linux.sh --out-dir /mnt/user/backup
+
+# Unraid LXC plugin with an explicit custom container directory (if needed)
+bash ./homelab-inventory-linux.sh --out-dir /mnt/user/backup --lxc-path /mnt/cache/lxc
+```
+
+Windows (PowerShell as administrator):
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\homelab-inventory-windows.ps1 -OutputDirectory "$env:USERPROFILE\Desktop"
+
+# Example Windows VM hosted on pve01
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\homelab-inventory-windows.ps1 -OutputDirectory "$env:USERPROFILE\Desktop" -ParentHost pve01 -InstanceId 105
+```
+
+The execution-policy argument affects this process only; organizational policies may still prevent execution.
+
+## Priority: architecture over package versions
+
+The default report emphasizes:
+
+1. Hardware, filesystems, ZFS pools/datasets, interfaces, network routes, and listening ports.
+2. Guest configurations and allocated resources (host-side).
+3. Running services and Docker containers (guest-side or host-side).
+4. Selected tool versions only.
+
+**Complete package lists are disabled by default.** Opt in only for debugging or audit purposes:
+
+```bash
+sudo bash ./homelab-inventory-linux.sh --out-dir . --full-packages
+```
+
+On Windows:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\homelab-inventory-windows.ps1 -IncludePrograms
+```
+
+Additional options: `--no-docker` on Linux; `-NoDocker` on Windows.
+
+## Virtualization support
+
+| Platform | Host-side discovery |
+|---|---|
+| Proxmox VE | `qm list`, `qm status`, **allowlisted** fields from `qm config`; `pct list`, `pct status`, **allowlisted** fields from `pct config` |
+| Unraid | Libvirt VM resources from `virsh dominfo`, disks from `domblklist`, networks from `domiflist`; native LXC status + **allowlisted** entries in each LXC `config` file (including ich777's plugin, provided the container path is discoverable) |
+| TrueNAS SCALE | Read-only filtered `midclt` queries: `vm.query` and, where supported, `virt.instance.query`; both adapt to API availability. Native LXC status/config where LXC CLI is available |
+| Debian | Libvirt VM details where `virsh` is installed and accessible; otherwise treated as a host or guest OS |
+| Windows | Hyper-V VM CPU, dynamic memory parameters, autostart, virtual hard disk paths, and attached virtual switches |
+
+TrueNAS virtualization internals and APIs have changed between releases; queries may be unavailable or return empty lists. Virtualization discovery is best-effort. The Unraid LXC plugin can use a custom image directory. If its containers are missing, rerun with `--lxc-path /mnt/cache/lxc` (substitute the actual directory configured in the plugin).
+
+## PCI and USB device discovery (version 1.3)
+
+These inventories are intended to identify TV tuner cards (DVB-T/T2/S/S2), capture
+adapters, HBA/SATA controllers, USB receivers and other connected hardware.
+
+- **Windows:** `hardware.pnp_devices` contains all currently present Plug and Play
+  devices with names, bus (`PCI`, `USB`, `HID`, `ACPI`, etc.), PnP class, status,
+  instance ID, parsed vendor/device IDs, and driver metadata when available.
+  `hardware.pnp_devices_status` reports the enumeration status. The primary
+  interface is `Get-PnpDevice -PresentOnly` with a CIM fallback. No driver
+  installation or probing is performed. PCI devices include subsystem IDs.
+- **Linux:** `hardware.pci` and `hardware.usb` retain the human-readable
+  outputs of `lspci -Dnn` and `lsusb`, if installed. The new structured
+  `hardware.pci_devices` and `hardware.usb_devices` are sourced directly from
+  `/sys/bus/pci/devices` and `/sys/bus/usb/devices`, respectively, and work
+  without installing `pciutils` or `usbutils`. PCI entries include the bound
+  kernel driver when available. USB serial numbers are **not** read.
+
+A hypervisor inventory lists hardware visible to the host. A VM/LXC report
+shows only devices exposed to that guest (e.g., PCI/USB passthrough).
+Windows PnP instance IDs **can contain serial-like unique IDs**: review before
+publishing or committing reports. All devices are reported to avoid missing
+unusual tuner classes; Windows reports can therefore be larger than before.
+
+## Docker inventory
+
+The collector reads running and stopped containers, including image, state, health, restart policy, Compose project/service, published ports, networks, bind mounts/volumes, memory/CPU limits, privilege flag, and network mode.
+
+It **does not** include Docker environment variables, all labels, entire `docker inspect` outputs, Compose source files, container command strings, secrets, or authentication settings.
+
+Note: If Docker CLI points to a remote context, it may inventory a remote engine. Review the `docker.context` field before correlating containers with a host.
+
+## Data model
+
+Illustrative top-level keys:
+
+```yaml
+schema_version: "1.3"
+platform: "proxmox"
+hostname: "pve01"
+deployment:
+  parent_host: ""
+  instance_id: ""
+  detected_virtualization: ""
+metadata: {}
+hardware: {}
+storage: {}
+network: {}
+software: {}
+services: {}
+platform_details: {}
+virtualization:
+  provider: "proxmox"
+  virtual_machines: []
+  system_containers: []
+lxc:
+  status: "unavailable"
+  containers: []
+docker:
+  status: "unavailable"
+  containers: []
+```
+
+Some Linux command output is embedded as YAML literal blocks for compatibility with standard utilities already installed on the host. Structured guest and Docker configuration is represented as YAML lists/maps. Windows emits structured YAML.
+
+## Privacy and reliability
+
+- Output files may expose private IP addresses, hostnames, mount paths, virtual disk paths, hardware inventory, and internal services. **Review reports before committing even to a private repository.**
+- Fields potentially containing passwords/keys, such as cloud-init passwords or full VM XML, are not exported. Config collection uses explicit allowlists; they are conservative but not a formal secret-scanning guarantee.
+- Linux reports are written with mode `0600`; Windows inherits destination directory ACLs.
+- The script needs enough permissions to query the hypervisor and Docker engine. Limited privileges produce partial results.
+- Run after major topology changes rather than on every package update. Store stable architectural decisions in Markdown and use YAML reports as evidence/snapshots.
+- Keep one current inventory per host/guest in project knowledge. Preserve dated snapshots in a private repository or local archive rather than uploading every historical snapshot to the ChatGPT project.
+
+## Verification
+
+Bash syntax and sample YAML parsing were validated locally with simulated Proxmox and TrueNAS command responses, including checks that excluded configuration keys did not enter the YAML. PowerShell and platform-specific integration paths require testing on their actual systems.
