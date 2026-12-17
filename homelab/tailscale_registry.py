@@ -1,6 +1,7 @@
 """Persist Tailscale observations separately from MAC-based interfaces."""
 from datetime import datetime, timezone
 import json
+import ipaddress
 import re
 import shlex
 
@@ -9,6 +10,9 @@ import paramiko
 import tailscale_collection
 
 TERMINAL = {"retired", "merged", "replaced"}
+TAILSCALE_RANGES = (ipaddress.ip_network("100.64.0.0/10"),
+                    ipaddress.ip_network("fd7a:115c:a1e0::/48"))
+ADDRESS_MAX_AGE_SECONDS = 3600
 
 
 def records(registry):
@@ -149,6 +153,103 @@ def probe_self(client, run, timeout, container=None, sudo_password=None):
         return None, "identity probe unavailable"
 
 
+
+def overlay_address(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    return str(addr) if any(addr in net for net in TAILSCALE_RANGES) else None
+
+
+def local_tunnel_addresses(raw):
+    """Accept local host addresses only, on the standard active TUN interface."""
+    if not isinstance(raw, list):
+        raise ValueError("Invalid interface list")
+    result = set()
+    for iface in raw:
+        if not isinstance(iface, dict) or iface.get("ifname") != "tailscale0":
+            continue
+        flags = iface.get("flags")
+        if not isinstance(flags, list) or not {"UP", "POINTOPOINT", "NOARP"}.issubset(flags):
+            continue
+        if iface.get("link_type") not in (None, "none"):
+            continue
+        for row in iface.get("addr_info", []):
+            if not isinstance(row, dict) or row.get("scope") != "global":
+                continue
+            if row.get("family") not in ("inet", "inet6"):
+                continue
+            if row.get("tentative") or row.get("dadfailed") or row.get("deprecated"):
+                continue
+            addr = overlay_address(row.get("local"))
+            if addr and ((row["family"] == "inet") == (":" not in addr)):
+                result.add(addr)
+    return sorted(result)
+
+
+def probe_addresses(client, run, timeout):
+    try:
+        rc, output = run(client, "ip -j address show", min(timeout, 10),
+                         max_output=2 * 1024 * 1024)
+        if rc or not output.strip():
+            return [], "local interface probe unavailable"
+        return local_tunnel_addresses(json.loads(output)), None
+    except (OSError, ValueError, TypeError, paramiko.SSHException):
+        return [], "local interface probe unavailable"
+
+
+def address_set(values):
+    if not isinstance(values, list):
+        return set()
+    return {addr for value in values if (addr := overlay_address(value)) is not None}
+
+
+def match_addresses(registry, addresses, now=None):
+    """Resolve all local tunnel addresses to exactly one freshly observed node.
+
+    Examine all namespaces and reject contradictory observer views. Never use
+    routes, hostnames, historical addresses or a prefix-only match.
+    """
+    now = now or datetime.now(timezone.utc)
+    local = set(addresses)
+    if not local:
+        return None, None
+    candidates = []
+    for suffix, net in registry.get("tailscale", {}).items():
+        for identity, node in net["nodes"].items():
+            if not node.get("visible_in_last_collection"):
+                continue
+            observation = node["observation"]
+            top = address_set(observation.get("addresses"))
+            views = [address_set(v["addresses"])
+                     for v in observation.get("observations", {}).values()
+                     if "addresses" in v]
+            all_addresses = set().union(top, *views)
+            if not local.intersection(all_addresses):
+                continue
+            consistent = bool(top) and all(v == top for v in views)
+            candidates.append((suffix, identity, node, net, top, consistent))
+    if not candidates:
+        return None, "no observed node matches local tunnel addresses"
+    if len(candidates) != 1:
+        return None, "ambiguous local tunnel address match"
+    suffix, identity, node, net, top, consistent = candidates[0]
+    if not consistent or not local.issubset(top):
+        return None, "conflicting or incomplete tunnel address match"
+    try:
+        stamp = datetime.fromisoformat(node["last_seen"])
+        age = (now - stamp).total_seconds()
+    except (KeyError, ValueError, TypeError):
+        return None, "invalid observation timestamp"
+    if not 0 <= age <= ADDRESS_MAX_AGE_SECONDS:
+        return None, "tailnet observation too old; refresh collect-tailscale --registry"
+    return {"suffix": suffix, "id": identity, "stable_id": net.get("stable_id"),
+            "local_addresses": sorted(local)}, None
+
+
 def bind_verified(registry, archive, identity, target, macs):
     """Called only after successful authenticated Linux inventory validation."""
     key = target["key"]
@@ -179,14 +280,20 @@ def bind_verified(registry, archive, identity, target, macs):
         if (ref and ref != key and other.get("kind") in ("target", "guest")
                 and iface.get("lifecycle") not in TERMINAL):
             return "CONFLICT", "MAC linked to another known host"
+    via_addresses = bool(identity.get("local_addresses"))
     node["binding"] = {
         "device_uuid": device["id"], "device_key_at_binding": key,
-        "method": "verified_ssh_inventory",
+        "method": "verified_ssh_tunnel_addresses" if via_addresses else "verified_ssh_inventory",
         "bound_at": datetime.now(timezone.utc).isoformat(),
         "evidence": {"ssh_host_key_verified": True,
-                     "remote_self_id": identity["id"],
                      "guest_mac_verified": key.startswith("guest:")},
     }
+    evidence = node["binding"]["evidence"]
+    if via_addresses:
+        evidence.update(local_interface="tailscale0", local_addresses=identity["local_addresses"],
+                        matched_observation_at=node["last_seen"])
+        return "LINKED", "authenticated local tunnel addresses"
+    evidence["remote_self_id"] = identity["id"]
     if identity.get("container"):
         node["binding"]["evidence"]["configured_container"] = identity["container"]
         return "LINKED", "authenticated self ID via configured Docker container"
