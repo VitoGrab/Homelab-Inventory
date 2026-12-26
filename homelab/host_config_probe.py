@@ -19,7 +19,10 @@ from urllib.parse import urlsplit
 
 MAX_FILE = 2 * 1024 * 1024
 MAX_HASH = 64 * 1024 * 1024
-MAX_ENTRIES = 4000
+MAX_ENTRIES = 12000
+DEFAULT_SCRIPT_ROOTS = ("/root", "/etc/pve/scripts", "/usr/local/bin", "/usr/local/sbin")
+SCRIPT_SKIP_DIRS = {"node_modules", "venv", "__pycache__", "site-packages", "dist", "build"}
+MAX_SCRIPT_REVIEW = 256 * 1024
 SAFE_NAME = re.compile(r"[A-Za-z0-9_./+@:-]+\Z")
 SECRET_NAME = re.compile(r"(^|[._-])(passwords?|passwd|secret[s]?|credentials?|tokens?|private|sasl_passwd|shadow|authorized_keys|id_rsa|id_ed25519|env)([._-]|$)", re.I)
 SCRIPT_SUFFIXES = {".sh", ".bash", ".py", ".pl", ".rb", ".ps1", ".lua", ".awk"}
@@ -30,7 +33,8 @@ BOOT_KEYS = {"quiet", "splash", "iommu", "intel_iommu", "amd_iommu", "iommu.stri
              "mitigations", "noapic", "nointremap", "intel_pstate", "initcall_blacklist"}
 MODULE_OPTIONS = {"ids", "disable_vga", "disable_idle_d3", "enable_gvt", "enable_guc",
                   "force_probe", "ignore_resource_conflict", "softdep", "enable", "modeset",
-                  "reset", "force_id", "poll_interval", "allow_unsafe_interrupts"}
+                  "reset", "force_id", "poll_interval", "allow_unsafe_interrupts", "nested", "ignore_msrs",
+                  "report_ignored_msrs", "zfs_arc_max", "zfs_arc_min", "s5wol", "quirks"}
 POSTFIX_KEYS = {"myhostname", "mydomain", "mydestination", "mynetworks", "inet_interfaces",
                 "inet_protocols", "relayhost", "smtp_tls_security_level", "smtp_use_tls",
                 "smtp_sasl_auth_enable", "smtp_sasl_security_options", "smtp_sasl_password_maps",
@@ -56,9 +60,7 @@ SCOPES = (
     ("/etc/cron.hourly", True, "scripts"), ("/etc/cron.daily", True, "scripts"),
     ("/etc/cron.weekly", True, "scripts"), ("/etc/cron.monthly", True, "scripts"),
     ("/etc/cron.yearly", True, "scripts"),
-    ("/usr/local/bin", True, "scripts"), ("/usr/local/sbin", True, "scripts"),
-    ("/root", False, "scripts"), ("/root/scripts", True, "scripts"),
-    ("/etc/pve/scripts", True, "scripts"), ("/usr/share/kvm", True, "rom"),
+    ("/usr/share/kvm", True, "rom"),
     ("/etc/pve/storage.cfg", False, "pve_storage"),
     ("/etc/pve/corosync.conf", False, "configuration"),
     ("/etc/pve/datacenter.cfg", False, "configuration"),
@@ -66,7 +68,8 @@ SCOPES = (
     ("/etc/network/interfaces.d", True, "configuration"),
     ("/etc/hosts", False, "configuration"), ("/etc/fstab", False, "configuration"),
     ("/etc/sensors3.conf", False, "configuration"), ("/etc/sensors.d", True, "configuration"),
-    ("/etc/systemd/network", True, "configuration"),
+    ("/etc/systemd/network", True, "network_link"),
+    ("/etc/vzdump.conf", False, "vzdump"), ("/etc/tlp.conf", False, "tlp"),
     ("/etc/systemd/timesyncd.conf", False, "configuration"),
     ("/etc/systemd/timesyncd.conf.d", True, "configuration"),
 )
@@ -170,7 +173,55 @@ def cron_entries(data, system):
         if script:
             item["script"] = script
         jobs.append(item)
+        # Find literal local helper paths even in shell wrappers, without exporting args.
+        references = sorted({m for m in re.findall(r"/(?:root/|etc/pve/scripts/|usr/local/(?:s?bin)/)[A-Za-z0-9_./+-]+", command)
+                             if safe_path(m)})
+        if references:
+            item["script_references"] = references
     return jobs
+
+
+def apt_settings(data, path):
+    def public_url(word):
+        try:
+            url = urlsplit(word)
+            if url.scheme not in ("http", "https") or not url.hostname or not re.fullmatch(r"[A-Za-z0-9.-]+", url.hostname):
+                return None
+            origin = url.scheme + "://" + url.hostname
+            # Only known public distro endpoints get path detail. Never userinfo/query.
+            if (url.hostname in {"download.proxmox.com", "enterprise.proxmox.com", "deb.debian.org", "security.debian.org"}
+                    and not url.username and not url.password and not url.query and not url.fragment
+                    and re.fullmatch(r"/[A-Za-z0-9_./-]*", url.path)):
+                return origin + url.path
+            return origin
+        except ValueError:
+            return None
+
+    def words(value):
+        return [v for v in value.split() if re.fullmatch(r"[A-Za-z0-9_.+-]+", v)]
+
+    entries = []
+    if path.endswith(".sources"):
+        for paragraph in re.split(r"\n\s*\n", data):
+            fields = {}
+            for line in paragraph.splitlines():
+                if not line.startswith(("#", " ", "	")) and ":" in line:
+                    k, v = line.split(":", 1)
+                    fields[k.lower()] = v.strip()
+            urls = [u for u in (public_url(w) for w in fields.get("uris", "").split()) if u]
+            if urls:
+                entries.append({"uris": urls, "enabled": fields.get("enabled", "yes").lower() != "no",
+                                "types": words(fields.get("types", "")), "suites": words(fields.get("suites", "")),
+                                "components": words(fields.get("components", ""))})
+    else:
+        for line in data.splitlines():
+            match = re.match(r"^\s*(#\s*)?(deb(?:-src)?)\s+(?:\[[^\]]+\]\s+)?(\S+)\s+(\S+)(.*)$", line)
+            if match:
+                url = public_url(match[3])
+                if url:
+                    entries.append({"uris": [url], "enabled": not bool(match[1]), "types": [match[2]],
+                                    "suites": words(match[4]), "components": words(match[5].split("#", 1)[0])})
+    return entries
 
 
 def settings(kind, path, data):
@@ -188,8 +239,11 @@ def settings(kind, path, data):
             if line.lstrip().startswith("#"):
                 continue
             fields = {}
-            for match in re.finditer(r'(ATTRS?\{idVendor\}|ATTRS?\{idProduct\}|SUBSYSTEMS?|MODE|GROUP)\s*(?:==|:=|=)\s*"([A-Za-z0-9_-]+)"', line):
+            for match in re.finditer(r'(ATTRS?\{idVendor\}|ATTRS?\{idProduct\}|ATTRS?\{address\}|SUBSYSTEMS?|ACTION|KERNELS?|NAME|MODE|GROUP)\s*(?:==|:=|=)\s*"([A-Za-z0-9_:.*-]+)"', line):
                 fields[match[1]] = match[2]
+            refs = sorted({m for m in re.findall(r"/(?:root/|etc/pve/scripts/|usr/local/(?:s?bin)/)[A-Za-z0-9_./+-]+", line) if safe_path(m)})
+            if refs:
+                fields["script_references"] = refs
             if fields:
                 rules.append(fields)
         return rules
@@ -208,20 +262,35 @@ def settings(kind, path, data):
                                       if v in ("serverino", "noserverino")]
         return items
     if kind == "apt":
-        # Repository origin, not raw URLs (which may contain private credentials).
-        origins = set()
+        return apt_settings(data, path)
+    if kind == "network_link":
+        section = None
         for line in data.splitlines():
-            if line.lstrip().startswith("#"):
-                continue
-            for word in line.split():
-                if word.startswith(("http://", "https://")):
-                    try:
-                        url = urlsplit(word)
-                        if url.hostname and re.fullmatch(r"[A-Za-z0-9.-]+", url.hostname):
-                            origins.add(url.scheme + "://" + url.hostname)
-                    except ValueError:
-                        pass
-        return sorted(origins)
+            line = line.strip()
+            if line in ("[Match]", "[Link]"):
+                section = line[1:-1]
+            elif line.startswith("["):
+                section = None
+            elif section and "=" in line and not line.startswith(("#", ";")):
+                key, value = (x.strip() for x in line.split("=", 1))
+                if key in {"OriginalName", "Name", "NamePolicy", "Path", "Driver", "Type",
+                           "MACAddress", "PermanentMACAddress", "MACAddressPolicy"} and re.fullmatch(r"[A-Za-z0-9_:. +@/-]+", value):
+                    result.setdefault(section, {})[key] = value
+        return result or None
+    if kind == "vzdump":
+        for line in data.splitlines():
+            key, sep, value = line.partition(":")
+            if sep and key.strip() in {"bwlimit", "compress", "mode", "tmpdir", "ionice", "pigz", "zstd", "performance", "fleecing", "stopwait", "maxfiles", "prune-backups", "lockwait"}:
+                if re.fullmatch(r"[A-Za-z0-9_./,= -]+", value.strip()):
+                    result[key.strip()] = value.strip()
+        return result or None
+    if kind == "tlp":
+        for line in data.splitlines():
+            key, sep, value = line.partition("=")
+            if sep and re.fullmatch(r"(?:TLP_ENABLE|CPU_[A-Z0-9_]+|PCIE_ASPM_[A-Z0-9_]+|RUNTIME_PM_[A-Z0-9_]+|SATA_LINKPWR_[A-Z0-9_]+)", key.strip()):
+                if re.fullmatch(r'[A-Za-z0-9_ .,"-]+', value.strip()):
+                    result[key.strip()] = value.strip('"')
+        return result or None
     if kind == "modules":
         return [line for line in (x.split("#", 1)[0].strip() for x in data.splitlines())
                 if re.fullmatch(r"[A-Za-z0-9_-]+", line)]
@@ -279,7 +348,8 @@ def settings(kind, path, data):
         elif kind == "sysctl" and re.fullmatch(r"[\w.-]+", key) and re.fullmatch(r"[-\d \t]+", value):
             result[key] = value
         elif kind == "systemd" and key in ("OnCalendar", "OnBootSec", "OnUnitActiveSec",
-                                            "OnUnitInactiveSec", "Persistent", "Unit", "WantedBy"):
+                                            "OnUnitInactiveSec", "Persistent", "Unit", "WantedBy", "Type", "RemainAfterExit",
+                                            "After", "Before", "Wants", "Requires", "Restart", "RestartSec"):
             if re.fullmatch(r"[A-Za-z0-9 .,*~:/_@+-]+", value):
                 result[key] = value
         elif kind == "systemd" and key.startswith("Exec"):
@@ -287,6 +357,15 @@ def settings(kind, path, data):
             jobs = cron_entries("@reboot " + value.lstrip("-+!:@"), False)
             if jobs:
                 result[key] = {k: v for k, v in jobs[0].items() if k != "schedule"}
+                # ethtool -K/-G style commands can contain important NIC settings.
+                try:
+                    words = shlex.split(value.lstrip("-+!:@"))
+                    if len(words) >= 4 and Path(words[0]).name == "ethtool" and words[1] in ("-K", "--offload", "--features") and re.fullmatch(r"[A-Za-z0-9_.-]+", words[2]):
+                        options = words[3:]
+                        if len(options) % 2 == 0 and all(re.fullmatch(r"[a-z0-9_-]+", k) and v in ("on", "off") for k, v in zip(options[::2], options[1::2])):
+                            result[key]["ethtool_offload"] = {"interface": words[2], "features": dict(zip(options[::2], options[1::2]))}
+                except ValueError:
+                    pass
     return result or None
 
 
@@ -352,9 +431,12 @@ def enumerate_scope(root, scope, recursive, kind):
         if recursive:
             def failed(exc):
                 raise exc
+            base_dev = base.stat().st_dev
             for directory, dirs, names in os.walk(base, followlinks=False, onerror=failed):
                 dirs[:] = sorted(d for d in dirs if not d.startswith(".") and
-                                 safe_path(d) and not (Path(directory) / d).is_symlink())
+                                 safe_path(d) and not (Path(directory) / d).is_symlink()
+                                 and (kind != "scripts" or (d not in SCRIPT_SKIP_DIRS and
+                                      (Path(directory) / d).stat().st_dev == base_dev)))
                 for name in sorted(names):
                     files.append(Path(directory) / name)
                     if len(files) > MAX_ENTRIES:
@@ -373,23 +455,27 @@ def script_candidate(path):
         mode = path.lstat().st_mode
         if not stat.S_ISREG(mode) and not stat.S_ISLNK(mode):
             return False
-        return path.suffix in SCRIPT_SUFFIXES or bool(mode & 0o111) or (
-            not path.is_symlink() and (read_text(path) or "").startswith("#!"))
+        if path.suffix in SCRIPT_SUFFIXES or bool(mode & 0o111):
+            return True
+        if stat.S_ISREG(mode):
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                return stream.read(2) == b"#!"
+        return False
     except OSError:
         return False
 
 
-def inventory_files(root):
+def inventory_files(root, script_roots=DEFAULT_SCRIPT_ROOTS):
     entries, sources = {}, {}
-    for scope, recursive, kind in SCOPES:
+    scopes = (*SCOPES, *((path, True, "scripts") for path in script_roots))
+    for scope, recursive, kind in scopes:
         status, paths = enumerate_scope(root, scope, recursive, kind)
         sources[scope] = status
         for path in paths:
             name = "/" + path.relative_to(root).as_posix()
             if not safe_path(name) or any(p.startswith(".") for p in path.relative_to(root).parts):
                 continue
-            # /root is intentionally top-level plus the explicit /root/scripts tree.
-            if kind == "scripts" and not script_candidate(path):
+            if kind == "scripts" and scope != "/etc/pve/scripts" and not script_candidate(path):
                 continue
             if kind == "apt" and path.suffix not in (".list", ".sources"):
                 continue
@@ -405,9 +491,9 @@ def inventory_files(root):
             entry = {"path": name, "category": kind, "type": "symlink" if stat.S_ISLNK(st.st_mode) else "file",
                      "mode": f"{stat.S_IMODE(st.st_mode):04o}", "size_bytes": st.st_size}
             if entry["type"] == "file":
-                if kind in {"scripts", "rom"}:
+                if kind == "scripts":
                     entry["sha256"] = digest(path, "sha256")
-                elif kind in {"boot", "modules", "modprobe", "watchdog", "sysctl", "systemd", "cron_system", "cron_user", "keepalived", "udev", "apt", "pve_storage"}:
+                elif kind in {"boot", "modules", "modprobe", "watchdog", "sysctl", "systemd", "cron_system", "cron_user", "keepalived", "udev", "apt", "pve_storage", "network_link", "vzdump", "tlp"}:
                     entry["settings"] = settings(kind, name, read_text(path))
             entries[name] = entry
     return entries, sources
@@ -489,18 +575,79 @@ def timer_units():
     return {"status": status, "items": sorted(items, key=lambda x: x["unit"]) if status == "ok" else None}
 
 
-def driver_overrides():
+def driver_overrides(root=Path("/")):
     result = {}
     for name, cmd in (("current", "list-overrides"), ("persisted", "list-persisted")):
         status, data = run(["driverctl", cmd])
         values = []
         for line in data.splitlines():
-            match = re.match(r"^([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])\s+([\w-]+)(?:\s|$)", line, re.I)
+            match = re.match(r"^([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])\s+([\w-]+|\(none\))(?:\s|$)", line, re.I)
             if match:
                 values.append({"pci_address": match[1], "driver": match[2]})
         result[name] = {"status": status, "items": values if status == "ok" else None}
+    # driverctl list-overrides returns 1 for an empty list in some Debian
+    # versions; sysfs is authoritative for the actual override, not bound driver.
+    sysfs = root / "sys/bus/pci/devices"
+    devices = sorted(sysfs.glob("*/driver_override"))
+    if devices:
+        values = []
+        complete = True
+        for path in devices:
+            value = read_text(path)
+            if value is None:
+                complete = False
+                continue
+            value = value.strip()
+            if value not in ("", "(null)"):
+                if re.fullmatch(r"[A-Za-z0-9_-]+", value):
+                    values.append({"pci_address": path.parent.name, "driver": value})
+                else:
+                    complete = False
+        if complete:
+            result["current"] = {"status": "ok", "source": "sysfs",
+                                 "driverctl_status": result["current"]["status"], "items": values}
     return result
 
+
+def module_parameters(root):
+    selected = {"kvm": ("ignore_msrs", "report_ignored_msrs"), "kvm_intel": ("nested",),
+                "zfs": ("zfs_arc_max", "zfs_arc_min"), "r8169": ("s5wol",),
+                "usb_storage": ("quirks",), "vfio_iommu_type1": ("allow_unsafe_interrupts",)}
+    result = {}
+    for module, keys in selected.items():
+        values = {}
+        for key in keys:
+            value = read_text(root / "sys/module" / module / "parameters" / key)
+            if value is not None and re.fullmatch(r"[A-Za-z0-9_,:.-]*", value.strip()):
+                values[key] = value.strip()
+        if values:
+            result[module] = values
+    return result
+
+
+def lvm_diff():
+    status, data = run(["lvmconfig", "--type", "diff"])
+    sections = []
+    keys = []
+    values = {}
+    if status == "ok":
+        for raw in data.splitlines():
+            line = raw.strip()
+            if re.fullmatch(r"[A-Za-z0-9_]+\s*\{", line):
+                sections.append(line.split("{")[0].strip())
+            elif line == "}" and sections:
+                sections.pop()
+            else:
+                key, sep, value = line.partition("=")
+                if sep and re.fullmatch(r"[A-Za-z0-9_]+", key.strip()):
+                    key = "/".join([*sections, key.strip()])
+                    keys.append(key)
+                    value = value.strip()
+                    if re.fullmatch(r"[-0-9.]+", value):
+                        values[key] = value
+                    elif key in ("devices/filter", "devices/global_filter", "activation/volume_list", "activation/auto_activation_volume_list") and re.fullmatch(r'[A-Za-z0-9_./"\[\], |^$*+?()!:-]+', value):
+                        values[key] = value
+    return {"status": status, "changed_keys": sorted(set(keys)), "settings": values}
 
 def postfix():
     status, data = run(["postconf", "-n"])
@@ -525,61 +672,69 @@ def postfix():
     return {"status": status, "settings": values if status == "ok" else None}
 
 
-def rom_references(root, hostname, entries):
-    base = root / "etc/pve/nodes"
-    refs = []
-    mapping = {}
-    map_data = read_text(root / "etc/pve/mapping/pci.cfg") or ""
-    current = None
-    for line in map_data.splitlines():
-        m = re.fullmatch(r"pci:\s+([\w.-]+)", line)
-        if m:
-            current = m[1]
-        elif current and line.strip().startswith("map "):
-            m = re.search(r"(?:^|,)node=([\w.-]+)(?:,|$)", line.strip()[4:])
-            if m:
-                mapping.setdefault(current, set()).add(m[1])
-    try:
-        files = sorted(base.glob("*/qemu-server/*.conf"))
-    except OSError:
-        return {"status": "error", "items": []}
-    failed = False
-    for path in files:
-        if not path.stem.isdigit() or not safe_path(path.parent.parent.name):
+def rom_inventory(root, entries, packages):
+    """Compare local QEMU data with package file lists, independently of VM configs."""
+    expected = set()
+    status = "not_applicable"
+    if "pve-qemu-kvm" in packages:
+        status, data = run(["dpkg-query", "-L", "pve-qemu-kvm"])
+        if status == "ok":
+            paths = {p for p in data.splitlines() if p.startswith("/usr/share/kvm/") and safe_path(p)}
+            # Package file lists include directories; do not report those as missing files.
+            expected = {p for p in paths if not any(other.startswith(p + "/") for other in paths)
+                        and not (root / p.lstrip("/")).is_dir()}
+    roms = {name: entry for name, entry in entries.items() if entry.get("category") == "rom"}
+    deviations = []
+    counts = {"package_default": 0, "package_owned_unverified": 0, "local_or_modified": 0, "package_missing": 0}
+    for path, entry in sorted(roms.items()):
+        classification = entry["classification"]
+        if classification == "PACKAGE_DEFAULT":
+            counts["package_default"] += 1
+        elif classification == "PACKAGE_OWNED":
+            counts["package_owned_unverified"] += 1
+        else:
+            counts["local_or_modified"] += 1
+            if entry["type"] == "file":
+                entry["sha256"] = digest(root / path.lstrip("/"), "sha256")
+            deviations.append(entry)
+        entries.pop(path)
+    for path in sorted(expected - roms.keys()):
+        if not (root / path.lstrip("/")).exists() and not (root / path.lstrip("/")).is_symlink():
+            counts["package_missing"] += 1
+            deviations.append({"path": path, "category": "rom", "packages": ["pve-qemu-kvm"],
+                               "classification": "PACKAGE_FILE_MISSING"})
+    return {"package_list_status": status, "baseline_package": "pve-qemu-kvm" if status != "not_applicable" else None,
+            "counts": counts, "items": deviations}
+
+
+def review_scripts(root, entries, requested):
+    """Only explicit reviewed paths, never symlinks, never binaries, bounded size."""
+    result = []
+    for name in requested:
+        item = entries.get(name)
+        if not item or item.get("category") != "scripts" or item.get("type") != "file":
+            result.append({"path": name, "status": "not_discovered"})
+            continue
+        path = root / name.lstrip("/")
+        if item.get("size_bytes", 0) > MAX_SCRIPT_REVIEW:
+            result.append({"path": name, "status": "too_large"})
             continue
         data = read_text(path)
-        if data is None:
-            failed = True
+        # Exact UTF-8 bytes must match discovered hash; no partial or binary files.
+        if data is None or hashlib.sha256(data.encode("utf-8")).hexdigest() != item.get("sha256"):
+            result.append({"path": name, "status": "unreadable_or_changed"})
             continue
-        for line in data.splitlines():
-            if line.startswith("["):
-                break
-            match = re.match(r"^(hostpci\d+):\s*(.*)$", line)
-            if not match:
-                continue
-            props = dict(x.split("=", 1) for x in match[2].split(",") if "=" in x)
-            rom = props.get("romfile")
-            if not rom or rom.startswith("/") or not safe_path(rom):
-                continue
-            key = "/usr/share/kvm/" + rom
-            vm_host = path.parent.parent.name
-            mapping_id = props.get("mapping")
-            candidates = sorted(mapping.get(mapping_id, set()))
-            role = "owner" if vm_host == hostname else "mapping_candidate" if hostname in candidates else "other_node"
-            file = root / key.lstrip("/")
-            refs.append({"vmid": int(path.stem), "vm_host": vm_host, "device": match[1],
-                         "mapping": mapping_id if mapping_id and safe_path(mapping_id) else None,
-                         "mapping_nodes": candidates, "rom": key, "local_role": role,
-                         "local_present": file.is_file(), "local_sha256": entries.get(key, {}).get("sha256")})
-    return {"status": "error" if failed else "ok" if base.is_dir() else "unavailable", "items": refs}
+        result.append({"path": name, "status": "ok", "content": data, "sha256": item["sha256"]})
+    return result
 
 
-def probe(root, hostname, platform):
-    entries, sources = inventory_files(root)
+def probe(root, hostname, platform, script_roots=DEFAULT_SCRIPT_ROOTS, review_paths=()):
+    entries, sources = inventory_files(root, script_roots)
     status, conffiles, packages = package_conffiles()
     ownership_ok, owners = package_owners(entries) if status == "ok" else (False, {})
     classify(root, entries, sources, conffiles, owners, ownership_ok)
     additional_conffile_drift(root, entries, conffiles)
+    roms = rom_inventory(root, entries, packages)
     # Verify a small PVE package allowlist to detect GUI modifications outside /etc.
     selected = sorted({"pve-manager", "proxmox-widget-toolkit"} & packages)
     verify_status, verify_data = run(["dpkg", "--verify", "--verify-format", "rpm", *selected], 90) if selected else ("not_applicable", "")
@@ -598,7 +753,7 @@ def probe(root, hostname, platform):
         value = (read_text(path) or "").strip()
         if re.fullmatch(r"[a-zA-Z0-9 _.-]+", value):
             identities.append({"device": path.parent.name, "identity": value})
-    return {"generator": "homelab-inventory/host-config", "schema_version": "1.0",
+    report = {"generator": "homelab-inventory/host-config", "schema_version": "1.1",
             "hostname": hostname, "platform": platform, "privileges": "root",
             "captured_at_utc": datetime.now(timezone.utc).isoformat(),
             "sources": sources, "files": [entries[p] for p in sorted(entries)],
@@ -606,14 +761,20 @@ def probe(root, hostname, platform):
                                  "verified_packages": selected, "verify_status": verify_status,
                                  "changed_files": modified},
             "runtime": {"kernel_arguments": boot_args(cmdline or ""), "loaded_modules": module_names,
-                        "watchdogs": identities, "driver_overrides": driver_overrides(), "postfix": postfix(),
+                        "watchdogs": identities, "driver_overrides": driver_overrides(root), "postfix": postfix(),
+                        "lvm_diff": lvm_diff(), "module_parameters": module_parameters(root),
                         "timers": timer_units()},
-            "rom_references": rom_references(root, hostname, entries) if platform == "proxmox" else {"status": "not_applicable", "items": []}}
+            "rom_inventory": roms}
+    if review_paths:
+        report["script_sources"] = review_scripts(root, entries, review_paths)
+    return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hostname", required=True)
+    parser.add_argument("--script-roots", default=json.dumps(DEFAULT_SCRIPT_ROOTS))
+    parser.add_argument("--review-paths", default="[]")
     args = parser.parse_args()
     if os.geteuid() != 0:
         return 2
@@ -623,7 +784,11 @@ def main():
         print(json.dumps({"generator": "homelab-inventory/host-config", "status": "unsupported",
                           "hostname": args.hostname}))
         return 0
-    print(json.dumps(probe(root, args.hostname, platform), ensure_ascii=True, sort_keys=True))
+    script_roots, review_paths = json.loads(args.script_roots), json.loads(args.review_paths)
+    for paths in (script_roots, review_paths):
+        if not isinstance(paths, list) or len(paths) > 32 or any(not safe_path(p) or not p.startswith("/") or p == "/" or str(Path(p)) != p or any(x.startswith(".") for x in Path(p).parts) for p in paths):
+            return 2
+    print(json.dumps(probe(root, args.hostname, platform, script_roots, review_paths), ensure_ascii=True, sort_keys=True))
     return 0
 
 

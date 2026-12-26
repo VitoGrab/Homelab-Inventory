@@ -654,23 +654,64 @@ directories, plus categorized, allowlisted values when safe:
   identities, udev hardware/vendor/mode fields, cron schedules, owner and
   executable/script identities, excluding command arguments and environment
   assignments.
-- Metadata for network interfaces, fstab, sensors, initramfs settings, systemd
-  network/time settings, package sources (origin only), and selected Proxmox
-  configuration. CIFS `serverino` and `noserverino` settings are identified.
-- Script metadata and SHA-256 for scripts and executables in `/usr/local/bin`,
-  `/usr/local/sbin`, `/root` (top-level), `/root/scripts` (recursive),
-  `/etc/pve/scripts` (recursive) and periodic cron directories.
-  Cluster-shared scripts may be observed on more than one node. Hidden and
-  secret-like names, other root home subtrees and symlink contents are excluded.
-  No script source or binary is copied.
-- Files in `/usr/share/kvm`, including package ownership, regular-file SHA-256,
-  and references to ROMs in active (not snapshot) VM configuration sections in
-  the cluster filesystem. The report distinguishes the VM's current owner,
-  other nodes eligible by PCI mapping, and unrelated nodes. Missing ROMs on
-  owners and mapping candidates are surfaced on stdout. Candidate warnings
-  indicate a potential migration dependency, not a requirement to install
-  every ROM on every host. No firmware data is downloaded or exported.
-  Symlink existence may be checked but its target contents are not hashed.
+- Selected .link interface match/naming fields (including the hardware addresses
+  used as local match selectors), ethtool offload flags for explicit -K commands,
+  cron literal script references even inside wrappers, module tuning values and
+  selected effective sysfs module parameters. LVM configuration diff keys and
+  safe values, selected TLP and vzdump settings, and APT suite/component/enabled
+  status (only public distro repository URLs retain paths; private origins only).
+- Script metadata and SHA-256 for recursively discovered scripts/executables
+  in configured roots, plus fixed periodic cron directories. Default roots:
+  /root, /etc/pve/scripts, /usr/local/bin, /usr/local/sbin. Include nonhidden
+  regular supporting files in the cluster script tree as well. Symlinked
+  directories, hidden or secret-like paths, nested mounts, generated
+  node_modules, venv, __pycache__, site-packages, dist and build directories
+  are excluded from script recursion. The directory scan is bounded.
+- QEMU firmware under /usr/share/kvm: compare to the installed package list
+  (dpkg-query -L pve-qemu-kvm), ownership and available package checksums.
+  The `rom_inventory` section contains summary counts and only deviations:
+  additional/unowned, modified, unknown or missing package files. Unmodified
+  package files are not individually exported or hashed with SHA-256. A custom
+  ROM can be detected even when no VM references it. No VM references are
+  needed for discovery and no firmware data is copied. Symlink contents are
+  not hashed.
+
+### Script scan roots and optional source review
+
+Configure this in the existing inventory-targets.yaml (outside the tooling
+submodule for a private deployment):
+
+```yaml
+host_config:
+  script_roots:
+    - /root
+    - /etc/pve/scripts
+    - /usr/local/bin
+    - /usr/local/sbin
+  script_content_allowlist:
+    pve01:
+      - /etc/pve/scripts/example.sh
+```
+
+A target may override `script_roots` with its own explicit path list. Paths
+must be exact absolute paths (no globs/traversal); a source allowlist entry
+must be within the selected roots and independently discovered as a regular
+file. Ordinary collection returns metadata only. For a manually selected
+host, explicitly opt in to retrieving the exact allowlisted source:
+
+```bash
+../.venv/bin/python collect-inventory.py collect-config --host pve01 --include-script-content
+```
+
+Source is written as private non-executable files under
+`homelab/state/host-config-script-review/<hostname>-<platform>/` inside the
+tooling checkout. This directory is gitignored. The original source path is
+preserved beneath the review folder. Contents are accepted only when the
+observed SHA-256 matches and the source is bounded UTF-8 text. Failed,
+absent or out-of-scope paths are reported, not substituted. Raw source never
+enters the inventory YAML. Source review may contain secrets from user scripts:
+review locally, remove secrets and only then promote appropriate files into
+the documentation repository. Do not copy the whole review directory into Git.
 
 ### Package drift
 
@@ -695,7 +736,8 @@ artifacts, SHA-256 is available for comparing content without committing it.
 The collector is deliberately not a full backup or config-management tool.
 It never copies /etc recursively, credentials, raw Postfix configuration,
 arbitrary systemd/cron command lines, environment settings, private keys or
-actual ROM/script contents. Some unknown settings are represented by file
+actual ROM contents. Script contents are excluded from all Git-bound reports;
+only the explicit local-review action described above may retrieve allowlisted source. Some unknown settings are represented by file
 metadata or omitted; in particular a modification of a redacted command
 argument at the same file size may not change the report. Source availability
 is explicit; optional commands such as driverctl or postconf may be absent.

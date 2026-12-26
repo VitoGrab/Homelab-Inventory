@@ -112,3 +112,15 @@ tailscale:
       credentials: LINUX
       container: tailscale
       # expected_magic_dns_suffix: other.example
+
+
+# Configuration inventory: exact directory roots and optional source whitelist.
+host_config:
+  script_roots:
+    - /root
+    - /etc/pve/scripts
+    - /usr/local/bin
+    - /usr/local/sbin
+  # Empty by default. Populate only after reviewing the intended file paths;
+  # source retrieval also requires --host and --include-script-content.
+  script_content_allowlist: {}

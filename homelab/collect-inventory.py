@@ -827,6 +827,8 @@ def collect_linux(args, targets, secrets):
 def collect_config(args, targets, secrets):
     """Collect selected host configurations without modifying the device registry."""
     config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+    if args.include_script_content and (not args.host or args.include_guests):
+        raise ValueError("Script content requires one explicit host selector")
     root = linux_collection.output_root(config, args.config)
     state_dir = BASE / "state"
     state_dir.mkdir(mode=0o700, exist_ok=True)
@@ -845,17 +847,25 @@ def collect_config(args, targets, secrets):
                 print(f"{key}: SKIPPED — retired or archived")
                 continue
             try:
-                report = config_collection.collect(target, secrets, source, open_discovery_ssh, run_command)
+                roots, whitelist = config_collection.script_options(config, target, args.include_script_content)
+                report = config_collection.collect(target, secrets, source, open_discovery_ssh, run_command, roots, whitelist)
                 if report is None:
                     print(f"{key}: SKIPPED — unsupported platform")
                     continue
+                review = report.pop("script_sources", [])
+                if review:
+                    review_dir = config_collection.save_script_review(state_dir, target, report, review)
+                    print(f"{key}: reviewed-source candidates — {sum(i['status'] == 'ok' for i in review)}/{len(review)} in {review_dir}")
+                    for item in review:
+                        if item["status"] != "ok":
+                            print(f"{key}: SCRIPT {item['status']} — {item['path']}")
                 path = config_collection.report_path(root, target, report)
                 config_collection.save_report(path, report)
                 completed += 1
                 print(f"{key}: OK — {path}")
-                for rom in report["rom_references"].get("items", []):
-                    if not rom["local_present"] and rom["local_role"] in ("owner", "mapping_candidate"):
-                        print(f"{key}: ROM MISSING ({rom['local_role']}) — VM {rom['vmid']} {rom['rom']}")
+                roms = report["rom_inventory"]
+                for rom in roms["items"]:
+                    print(f"{key}: ROM {rom['classification']} — {rom['path']}")
             except (OSError, ValueError, KeyError, TypeError, paramiko.SSHException, yaml.YAMLError) as exc:
                 # Do not log raw remote content, commands or exception payloads.
                 failed += 1
@@ -997,6 +1007,7 @@ def main():
     config_scan = sub.add_parser("collect-config", help="Collect selected local configuration and package drift")
     config_scan.add_argument("--host")
     config_scan.add_argument("--include-guests", action="store_true", help="Include cached, managed running Linux guests")
+    config_scan.add_argument("--include-script-content", action="store_true", help="Copy explicitly allowlisted source to local gitignored review state; requires --host")
     sub.add_parser("report-archive").add_argument("--apply", action="store_true")
     sub.add_parser("state-migrate")
     sub.add_parser("state-check")

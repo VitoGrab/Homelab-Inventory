@@ -54,9 +54,9 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(len(files[path]["sha256"]), 64)
         self.assertIn("acpi_enforce_resources=lax", files["/etc/default/grub"]["settings"]["GRUB_CMDLINE_LINUX_DEFAULT"])
         self.assertEqual(files["/etc/cron.d/local"]["settings"][0]["script"], "/root/override.sh")
-        self.assertEqual(files["/etc/apt/sources.list.d/custom.list"]["settings"], ["https://repo.example.com"])
+        self.assertEqual(files["/etc/apt/sources.list.d/custom.list"]["settings"][0]["uris"], ["https://repo.example.com"])
         self.assertEqual(files["/etc/pve/storage.cfg"]["settings"][0]["options"], ["noserverino"])
-        self.assertEqual(statuses["/root/scripts"], "ok")
+        self.assertEqual(statuses["/root"], "ok")
 
     def test_package_classification(self):
         self.file("/etc/modules", "bare")
@@ -75,7 +75,12 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(entries["/etc/modprobe.d/missing.conf"]["classification"], "PACKAGE_FILE_MISSING")
         self.assertEqual(entries["/usr/share/kvm/custom.rom"]["classification"], "UNOWNED")
         self.assertEqual(entries["/usr/share/kvm/standard.bin"]["classification"], "PACKAGE_DEFAULT")
-        self.assertEqual(len(entries["/usr/share/kvm/custom.rom"]["sha256"]), 64)
+        with patch.object(probe, "run", return_value=("ok", "/usr/share/kvm/standard.bin\n/usr/share/kvm/missing.bin\n")):
+            roms = probe.rom_inventory(self.root, entries, {"pve-qemu-kvm"})
+        self.assertEqual(roms["counts"]["package_default"], 1)
+        self.assertEqual(roms["counts"]["package_missing"], 1)
+        self.assertEqual(len(roms["items"][0]["sha256"]), 64)
+        self.assertNotIn("/usr/share/kvm/standard.bin", entries)
 
     def test_package_command_parsing(self):
         with patch.object(probe, "run", return_value=("ok", "grub-common\tii \n /etc/default/grub " + "a"*32 + "\n held\nqemu\thi \n")):
@@ -84,19 +89,35 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(records["/etc/default/grub"], ("grub-common", "a"*32))
         self.assertEqual(installed, {"grub-common", "qemu"})
 
-    def test_rom_cross_reference_and_missing_candidate(self):
-        self.file("/etc/pve/nodes/pve-one/qemu-server/200.conf",
-                  "hostpci0: mapping=iGPU,pcie=1,romfile=custom.rom\n[snapshot]\nhostpci0: romfile=old.rom\n")
-        self.file("/etc/pve/nodes/pve-two/qemu-server/201.conf", "hostpci0: mapping=iGPU,romfile=missing.rom\n")
-        self.file("/etc/pve/mapping/pci.cfg", "pci: iGPU\n\tmap id=8086:abcd,node=pve-one,path=0000:00:02.0\n\tmap id=8086:abcd,node=pve-two,path=0000:00:02.0\n")
-        self.file("/usr/share/kvm/custom.rom", "rom")
+    def test_recursive_scripts_and_review(self):
+        source = self.file("/root/custom/nested/no-vm.sh", "#!/bin/sh\necho example\n")
+        self.file("/etc/pve/scripts/inner/other.sh", "echo other")
+        self.file("/root/.cache/ignored.sh", "ignore")
+        self.file("/root/project/venv/ignored.sh", "ignore")
+        self.file("/root/custom/secret.sh", "private")
         entries, _ = probe.inventory_files(self.root)
-        refs = probe.rom_references(self.root, "pve-one", entries)["items"]
-        self.assertEqual(len(refs), 2)
-        self.assertEqual(refs[0]["local_role"], "owner")
-        self.assertTrue(refs[0]["local_present"])
-        self.assertEqual(refs[1]["local_role"], "mapping_candidate")
-        self.assertFalse(refs[1]["local_present"])
+        self.assertIn("/root/custom/nested/no-vm.sh", entries)
+        self.assertIn("/etc/pve/scripts/inner/other.sh", entries)
+        self.assertNotIn("/root/.cache/ignored.sh", entries)
+        self.assertNotIn("/root/project/venv/ignored.sh", entries)
+        result = probe.review_scripts(self.root, entries, ["/root/custom/nested/no-vm.sh", "/root/custom/secret.sh"])
+        self.assertEqual(result[0]["content"], source.read_text())
+        self.assertEqual(result[1]["status"], "not_discovered")
+        source.write_text("changed")
+        self.assertEqual(probe.review_scripts(self.root, entries, ["/root/custom/nested/no-vm.sh"])[0]["status"], "unreadable_or_changed")
+
+    def test_new_configuration_fields(self):
+        module = probe.settings("modprobe", "/etc/modprobe.d/zfs.conf", "options zfs zfs_arc_max=4294967296")
+        self.assertEqual(module[0]["known_options"], ["zfs_arc_max=4294967296"])
+        cron = probe.cron_entries("@reboot (sleep 10; /root/sync.sh --password SECRET)", False)
+        self.assertEqual(cron[0]["script_references"], ["/root/sync.sh"])
+        link = probe.settings("network_link", "/etc/systemd/network/test.link", "[Match]\nPermanentMACAddress=00:11:22:33:44:55\n[Link]\nName=eno1gb")
+        self.assertEqual(link["Link"]["Name"], "eno1gb")
+        apt = probe.settings("apt", "/etc/apt/sources.list.d/pve-test.sources", "Types: deb\nURIs: http://download.proxmox.com/debian/pve\nSuites: trixie\nComponents: pve-test\nEnabled: no")
+        self.assertEqual(apt[0]["components"], ["pve-test"])
+        self.assertFalse(apt[0]["enabled"])
+        service = probe.settings("systemd", "/etc/systemd/system/nic.service", "ExecStart=/sbin/ethtool -K eno1gb gro off tso off")
+        self.assertEqual(service["ExecStart"]["ethtool_offload"]["features"]["gro"], "off")
 
     def test_symlink_not_read(self):
         private = self.file("/elsewhere/private", "SECRET")
@@ -120,9 +141,26 @@ class ProbeTests(unittest.TestCase):
         })
         self.assertEqual(set(entries), {"/etc/other.conf", "/etc/app_missing.conf"})
         with patch.object(probe, "run", side_effect=[("ok", "0000:00:17.0 vfio-pci\n"), ("ok", "")]):
-            data = probe.driver_overrides()
+            data = probe.driver_overrides(self.root)
         self.assertEqual(data["current"]["items"][0]["pci_address"], "0000:00:17.0")
         self.assertEqual(data["persisted"]["items"], [])
+
+    def test_module_runtime_and_lvm_diff(self):
+        self.file("/sys/module/kvm/parameters/ignore_msrs", "Y\n")
+        self.file("/sys/module/zfs/parameters/zfs_arc_max", "4294967296")
+        self.assertEqual(probe.module_parameters(self.root)["kvm"]["ignore_msrs"], "Y")
+        with patch.object(probe, "run", return_value=("ok", "devices {\nuse_devicesfile=0\nfilter=[ \"a|/dev/sda|\" ]\n}\n")):
+            diff = probe.lvm_diff()
+        self.assertEqual(diff["settings"]["devices/use_devicesfile"], "0")
+        self.assertIn("devices/filter", diff["changed_keys"])
+
+    def test_driver_override_empty_sysfs(self):
+        self.file("/sys/bus/pci/devices/0000:00:17.0/driver_override", "(null)\n")
+        with patch.object(probe, "run", side_effect=[("exit_1", ""), ("ok", "")]):
+            current = probe.driver_overrides(self.root)["current"]
+        self.assertEqual(current["status"], "ok")
+        self.assertEqual(current["items"], [])
+        self.assertEqual(current["driverctl_status"], "exit_1")
 
     def test_postfix_only_selected_values(self):
         text = ("relayhost = [smtp.gmail.com]:587\n"
@@ -142,10 +180,10 @@ class ControllerTests(unittest.TestCase):
                 "credentials": "LINUX", "command_timeout": 10, "escalation": "none"}
 
     def report(self):
-        return {"generator": controller.GENERATOR, "schema_version": "1.0", "hostname": "pve-test",
+        return {"generator": controller.GENERATOR, "schema_version": "1.1", "hostname": "pve-test",
                 "platform": "proxmox", "privileges": "root", "captured_at_utc": "2026-01-01",
                 "sources": {"/root": "ok"}, "files": [], "package_metadata": {"conffiles_status": "ok", "ownership_status": "ok"},
-                "runtime": {}, "rom_references": {"status": "ok", "items": []}}
+                "runtime": {}, "rom_inventory": {"package_list_status": "ok", "items": []}}
 
     def test_remote_and_atomic_report(self):
         client = Mock()
@@ -184,6 +222,32 @@ class ControllerTests(unittest.TestCase):
         self.assertIn("sudo -S", runner.call_args_list[0].args[1])
         self.assertEqual(runner.call_args_list[0].args[3], "fake")
         self.assertEqual(runner.call_count, 3)
+
+    def test_review_allowlist_and_never_report_source(self):
+        config = {"host_config": {"script_roots": ["/root"], "script_content_allowlist": {"pve-test": ["/root/one.sh"]}}}
+        roots, paths = controller.script_options(config, self.target(), True)
+        self.assertEqual(roots, ["/root"])
+        self.assertEqual(paths, ["/root/one.sh"])
+        self.assertEqual(controller.script_options(config, self.target(), False)[1], [])
+        with self.assertRaises(ValueError):
+            controller.script_options({"host_config": {"script_roots": ["/"]}}, self.target())
+        content = "echo test\n"
+        raw = {**self.report(), "script_sources": [{"path": paths[0], "status": "ok", "content": content,
+                   "sha256": hashlib.sha256(content.encode()).hexdigest()}]}
+        with self.assertRaises(ValueError):
+            controller.checked_report(json.dumps(raw), self.target(), "pve-test")
+        report = controller.checked_report(json.dumps(raw), self.target(), "pve-test", paths)
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            with self.assertRaises(ValueError):
+                controller.save_report(base / "report.yaml", report)
+            items = report.pop("script_sources")
+            review_dir = controller.save_script_review(base, self.target(), report, items)
+            script = review_dir / "root/one.sh"
+            self.assertEqual(script.read_text(), content)
+            self.assertEqual(script.stat().st_mode & 0o777, 0o600)
+            controller.save_report(base / "report.yaml", report)
+            self.assertNotIn(content, (base / "report.yaml").read_text())
 
     def test_default_selectors(self):
         targets = {"pve-test": self.target(), "unraid": {**self.target(), "name": "unraid", "platform": "unraid"},

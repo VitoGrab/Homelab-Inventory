@@ -178,7 +178,7 @@ PBS physical targets; use `--include-guests` to include previously discovered
 managed running Linux guests, or select a specific guest by its scoped ID.
 Unraid, TrueNAS, Windows and HAOS are not supported by this configuration probe.
 See [configuration collection](homelab/AUTOMATION.md#host-configuration-collection)
-for scope, data minimization, report paths and limitations.
+for scope, data minimization, recursive script roots and optional exact source allowlists. QEMU ROM inventory reports package deviations rather than every package-provided file.
 
 ## Virtualization support
 
