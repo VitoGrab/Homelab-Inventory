@@ -602,3 +602,109 @@ Example guest configuration (verify DNS and the SSH host key first):
 
 Host-only and pending guests remain in hypervisor reports and SQLite discovery;
 no standalone guest report is generated for either policy.
+
+
+## Host configuration collection
+
+This independent, opt-in action collects rebuild evidence from remote Debian,
+Proxmox VE and Proxmox Backup Server targets. It uses the same validated SSH
+host keys, credentials, privilege escalation and cached guest MAC identity
+checks as infrastructure collection. The remote probe is Python standard
+library only; no additional host package is required, and no files, packages,
+services, timers, driver binding, watchdogs or other host settings are changed.
+
+```bash
+../.venv/bin/python collect-inventory.py collect-config --host pve01
+../.venv/bin/python collect-inventory.py collect-config
+../.venv/bin/python collect-inventory.py collect-config --include-guests
+../.venv/bin/python collect-inventory.py collect-config --host lab-pve:100
+```
+
+Use the existing explicit `--config` and `--env` options before the subcommand.
+By default only eligible configured physical targets are contacted. A managed
+guest must already have a cached running observation and verified MAC
+configuration; no discovery, start, refresh or migration is initiated. Direct
+target names must match the host name (or use `expected_hostname`).
+`collect_config: false` on a target/guest opts it out. Use
+`config_collection_timeout` in seconds if the default (at least 240 seconds)
+is too short. Unsupported platforms and disabled/retired/archived targets are
+skipped. A failed/incomplete scan retains its last report. This action neither
+changes registry entries nor commits or pushes reports.
+
+Reports are stored separately under the configured `out_dir`:
+
+- `host-config/<hostname>-<platform>.yaml` for direct targets;
+- `host-config/vms_lxcs/<hostname>-<platform>.yaml` for managed guests;
+- external targets use an additional `external/` directory.
+The existing optional `report_file` basename is honored within these separate
+directories. Each file has an explicit target identity and is atomically
+replaced only after successful validation. Review reports before committing.
+
+### Collected configuration
+
+The report includes file paths, type, mode and size for selected configuration
+directories, plus categorized, allowlisted values when safe:
+
+- GRUB and kernel arguments, persistent modules and modprobe rules; active
+  allowlisted kernel arguments and loaded modules.
+- driverctl current and persisted PCI overrides, watchdog identity and module
+  selection, selected effective non-default Postfix parameters, selected
+  Keepalived VRRP settings (no authentication secret), numeric sysctl values.
+- Systemd local units/drop-ins and timer states; selected timer and executable
+  identities, udev hardware/vendor/mode fields, cron schedules, owner and
+  executable/script identities, excluding command arguments and environment
+  assignments.
+- Metadata for network interfaces, fstab, sensors, initramfs settings, systemd
+  network/time settings, package sources (origin only), and selected Proxmox
+  configuration. CIFS `serverino` and `noserverino` settings are identified.
+- Script metadata and SHA-256 for scripts and executables in `/usr/local/bin`,
+  `/usr/local/sbin`, `/root` (top-level), `/root/scripts` (recursive),
+  `/etc/pve/scripts` (recursive) and periodic cron directories.
+  Cluster-shared scripts may be observed on more than one node. Hidden and
+  secret-like names, other root home subtrees and symlink contents are excluded.
+  No script source or binary is copied.
+- Files in `/usr/share/kvm`, including package ownership, regular-file SHA-256,
+  and references to ROMs in active (not snapshot) VM configuration sections in
+  the cluster filesystem. The report distinguishes the VM's current owner,
+  other nodes eligible by PCI mapping, and unrelated nodes. Missing ROMs on
+  owners and mapping candidates are surfaced on stdout. Candidate warnings
+  indicate a potential migration dependency, not a requirement to install
+  every ROM on every host. No firmware data is downloaded or exported.
+  Symlink existence may be checked but its target contents are not hashed.
+
+### Package drift
+
+The probe queries installed package conffile checksums and file ownership with
+dpkg-query, compares hashes locally, and checks package md5sums for known
+files in selected scopes. Additional modified/missing package conffiles under
+`/etc` are identified by path and owning package only. The limited
+`dpkg --verify` check of installed pve-manager and proxmox-widget-toolkit
+packages can expose local GUI modifications outside /etc.
+
+Classification: `PACKAGE_DEFAULT` (matching recorded package checksum),
+`PACKAGE_MODIFIED`, `PACKAGE_FILE_MISSING`, `PACKAGE_OWNED` (owner known,
+content not verified), `UNOWNED` (no recorded package owner), `UNKNOWN`.
+Unowned files can be generated by package scripts or applications; this is
+**not** proof of manual customization. The baseline is the local dpkg metadata,
+not a pristine OS installation. Changes between successful collections are
+tracked by reviewing the generated report diff in Git. For script and ROM
+artifacts, SHA-256 is available for comparing content without committing it.
+
+### Data minimization and next steps
+
+The collector is deliberately not a full backup or config-management tool.
+It never copies /etc recursively, credentials, raw Postfix configuration,
+arbitrary systemd/cron command lines, environment settings, private keys or
+actual ROM/script contents. Some unknown settings are represented by file
+metadata or omitted; in particular a modification of a redacted command
+argument at the same file size may not change the report. Source availability
+is explicit; optional commands such as driverctl or postconf may be absent.
+Script hashes are for comparison only. Review any script before manually
+promoting its sanitized source into a host-config scripts directory in the
+documentation repository. Authorize and store required secrets and firmware
+separately. Do not treat package drift results as a security integrity audit.
+
+Limitations: explicit paths and bounded file/directory sizes, no general
+reconstruction of arbitrary generated configuration/defaults, no live
+migration readiness guarantee, and no Unraid or TrueNAS adapter in this
+initial version.

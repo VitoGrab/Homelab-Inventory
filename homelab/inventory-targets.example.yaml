@@ -20,6 +20,8 @@ targets:
     role: hypervisor
     platform: proxmox
     scope: lab-pve
+    # collect_config: false  # optional opt-out from collect-config
+    # config_collection_timeout: 240
 
   nas01:
     address: 192.0.2.20

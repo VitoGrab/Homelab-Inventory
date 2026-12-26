@@ -163,6 +163,23 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\homelab-inventory-wind
 
 Additional options: `--no-docker` on Linux; `-NoDocker` on Windows.
 
+## Host configuration inventory
+
+The separate read-only configuration collector reuses the infrastructure target
+configuration and verified SSH credentials. It does not replace the ordinary
+hardware/service/guest inventory or change the device registry.
+
+```bash
+tools/.venv/bin/python tools/homelab/collect-inventory.py --config config/homelab/inventory-targets.yaml --env config/homelab/.env collect-config --host pve01
+```
+
+Without a host selector, it collects eligible configured Debian, Proxmox VE and
+PBS physical targets; use `--include-guests` to include previously discovered
+managed running Linux guests, or select a specific guest by its scoped ID.
+Unraid, TrueNAS, Windows and HAOS are not supported by this configuration probe.
+See [configuration collection](homelab/AUTOMATION.md#host-configuration-collection)
+for scope, data minimization, report paths and limitations.
+
 ## Virtualization support
 
 | Platform | Host-side discovery |

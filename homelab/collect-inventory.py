@@ -21,6 +21,7 @@ import device_registry
 import registry_lifecycle as lifecycle
 import state_store
 import linux_collection
+import config_collection
 import haos_collection
 import tailscale_collection
 import tailscale_registry
@@ -822,6 +823,46 @@ def collect_linux(args, targets, secrets):
         return int(failed)
 
 
+
+def collect_config(args, targets, secrets):
+    """Collect selected host configurations without modifying the device registry."""
+    config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+    root = linux_collection.output_root(config, args.config)
+    state_dir = BASE / "state"
+    state_dir.mkdir(mode=0o700, exist_ok=True)
+    with (state_dir / "config-collection.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        hv, registry, archive = state_store.load(state_dir)
+        plans = config_collection.select_plans(config, targets, hv, registry, args.host, args.include_guests)
+        if not plans:
+            print("No eligible Debian/Proxmox target matched")
+            return 1
+        source = (BASE / "host_config_probe.py").read_text(encoding="utf-8")
+        completed = failed = 0
+        for target in plans:
+            key = target["key"]
+            if key in archive["devices"] or registry["devices"].get(key, {}).get("lifecycle") == "retired":
+                print(f"{key}: SKIPPED — retired or archived")
+                continue
+            try:
+                report = config_collection.collect(target, secrets, source, open_discovery_ssh, run_command)
+                if report is None:
+                    print(f"{key}: SKIPPED — unsupported platform")
+                    continue
+                path = config_collection.report_path(root, target, report)
+                config_collection.save_report(path, report)
+                completed += 1
+                print(f"{key}: OK — {path}")
+                for rom in report["rom_references"].get("items", []):
+                    if not rom["local_present"] and rom["local_role"] in ("owner", "mapping_candidate"):
+                        print(f"{key}: ROM MISSING ({rom['local_role']}) — VM {rom['vmid']} {rom['rom']}")
+            except (OSError, ValueError, KeyError, TypeError, paramiko.SSHException, yaml.YAMLError) as exc:
+                # Do not log raw remote content, commands or exception payloads.
+                failed += 1
+                print(f"{key}: COLLECTION_ERROR — {type(exc).__name__}; retaining last report")
+        print(f"Host configuration collection: {completed}/{len(plans)} reports updated")
+        return int(bool(failed))
+
 def archive_reports(args):
     config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     root = linux_collection.output_root(config, args.config)
@@ -953,6 +994,9 @@ def main():
     ts_options.add_argument("--no-tailscale", dest="tailscale", action="store_false",
                             help="Disable the Tailscale identity probe and binding")
     collection.set_defaults(tailscale=True)
+    config_scan = sub.add_parser("collect-config", help="Collect selected local configuration and package drift")
+    config_scan.add_argument("--host")
+    config_scan.add_argument("--include-guests", action="store_true", help="Include cached, managed running Linux guests")
     sub.add_parser("report-archive").add_argument("--apply", action="store_true")
     sub.add_parser("state-migrate")
     sub.add_parser("state-check")
@@ -1015,7 +1059,7 @@ def main():
             return 1
     try:
         targets = load_config(args.config)
-        if getattr(args, "host", None) and args.action != "collect-linux":
+        if getattr(args, "host", None) and args.action not in ("collect-linux", "collect-config"):
             if args.host not in targets:
                 parser.error("Unknown target: " + args.host)
             targets = {args.host: targets[args.host]}
@@ -1027,6 +1071,12 @@ def main():
     except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError, sqlite3.Error):
         print("Invalid configuration or credentials file permissions", file=sys.stderr)
         return 2
+    if args.action == "collect-config":
+        try:
+            return collect_config(args, targets, secrets)
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, yaml.YAMLError) as exc:
+            print(f"Host configuration collection: ERROR — {type(exc).__name__}", file=sys.stderr)
+            return 1
     if args.action == "collect-linux":
         try:
             return collect_linux(args, targets, secrets)
