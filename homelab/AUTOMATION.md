@@ -654,6 +654,9 @@ directories, plus categorized, allowlisted values when safe:
   identities, udev hardware/vendor/mode fields, cron schedules, owner and
   executable/script identities, excluding command arguments and environment
   assignments.
+- Modprobe options with captured values are emitted only in `known_options`;
+  `unparsed_options` lists only names whose values were not parsed, and is omitted
+  if empty. There is no duplicate option-name list.
 - Selected .link interface match/naming fields (including the hardware addresses
   used as local match selectors), ethtool offload flags for explicit -K commands,
   cron literal script references even inside wrappers, module tuning values and

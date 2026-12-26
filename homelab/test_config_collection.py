@@ -109,6 +109,13 @@ class ProbeTests(unittest.TestCase):
     def test_new_configuration_fields(self):
         module = probe.settings("modprobe", "/etc/modprobe.d/zfs.conf", "options zfs zfs_arc_max=4294967296")
         self.assertEqual(module[0]["known_options"], ["zfs_arc_max=4294967296"])
+        self.assertNotIn("option_names", module[0])
+        self.assertNotIn("unparsed_options", module[0])
+        mixed = probe.settings("modprobe", "/etc/modprobe.d/zfs.conf",
+                               "options zfs zfs_arc_max=4294967296 extra=REDACT_ME")
+        self.assertEqual(mixed[0]["known_options"], ["zfs_arc_max=4294967296"])
+        self.assertEqual(mixed[0]["unparsed_options"], ["extra"])
+        self.assertNotIn("REDACT_ME", json.dumps(mixed))
         cron = probe.cron_entries("@reboot (sleep 10; /root/sync.sh --password SECRET)", False)
         self.assertEqual(cron[0]["script_references"], ["/root/sync.sh"])
         link = probe.settings("network_link", "/etc/systemd/network/test.link", "[Match]\nPermanentMACAddress=00:11:22:33:44:55\n[Link]\nName=eno1gb")

@@ -303,11 +303,19 @@ def settings(kind, path, data):
             if words[0] in ("blacklist", "options", "softdep", "install", "remove"):
                 item = {"directive": words[0], "module": words[1]}
                 if words[0] == "options":
-                    item["option_names"] = [w.split("=", 1)[0] for w in words[2:]
-                                            if "=" in w and re.fullmatch(r"[A-Za-z0-9_-]+", w.split("=", 1)[0])]
-                    item["known_options"] = [w for w in words[2:]
-                                             if w.split("=", 1)[0] in MODULE_OPTIONS and
-                                             re.fullmatch(r"[\w.,:=+-]+", w)]
+                    known, unparsed = [], []
+                    for word in words[2:]:
+                        name, sep, _ = word.partition("=")
+                        if not sep or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+                            continue
+                        if name in MODULE_OPTIONS and re.fullmatch(r"[\w.,:=+-]+", word):
+                            known.append(word)
+                        elif name not in unparsed:
+                            unparsed.append(name)
+                    if known:
+                        item["known_options"] = known
+                    if unparsed:
+                        item["unparsed_options"] = unparsed
                 if words[0] == "softdep":
                     item["dependencies"] = [w for w in words[2:] if re.fullmatch(r"[\w:-]+", w)]
                 entries.append(item)
