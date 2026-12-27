@@ -829,6 +829,8 @@ def collect_config(args, targets, secrets):
     config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     if args.include_script_content and (not args.host or args.include_guests):
         raise ValueError("Script content requires one explicit host selector")
+    if args.overwrite_script_content and not args.include_script_content:
+        raise ValueError("--overwrite-script-content requires --include-script-content")
     root = linux_collection.output_root(config, args.config)
     state_dir = BASE / "state"
     state_dir.mkdir(mode=0o700, exist_ok=True)
@@ -847,18 +849,21 @@ def collect_config(args, targets, secrets):
                 print(f"{key}: SKIPPED — retired or archived")
                 continue
             try:
-                roots, whitelist = config_collection.script_options(config, target, args.include_script_content)
-                report = config_collection.collect(target, secrets, source, open_discovery_ssh, run_command, roots, whitelist)
+                roots, exports = config_collection.script_options(
+                    config, target, args.include_script_content, args.config)
+                report = config_collection.collect(target, secrets, source, open_discovery_ssh, run_command, roots, list(exports))
                 if report is None:
                     print(f"{key}: SKIPPED — unsupported platform")
                     continue
                 review = report.pop("script_sources", [])
                 if review:
-                    review_dir = config_collection.save_script_review(state_dir, target, report, review)
-                    print(f"{key}: reviewed-source candidates — {sum(i['status'] == 'ok' for i in review)}/{len(review)} in {review_dir}")
-                    for item in review:
-                        if item["status"] != "ok":
-                            print(f"{key}: SCRIPT {item['status']} — {item['path']}")
+                    results = config_collection.save_script_exports(
+                        state_dir, target, report, review, exports, args.overwrite_script_content)
+                    for name, status, destination in results:
+                        suffix = f" -> {destination}" if destination else ""
+                        if status == "conflict":
+                            suffix += " (existing export preserved; incoming copy in state)"
+                        print(f"{key}: SCRIPT {status} — {name}{suffix}")
                 path = config_collection.report_path(root, target, report)
                 config_collection.save_report(path, report)
                 completed += 1
@@ -1007,7 +1012,8 @@ def main():
     config_scan = sub.add_parser("collect-config", help="Collect selected local configuration and package drift")
     config_scan.add_argument("--host")
     config_scan.add_argument("--include-guests", action="store_true", help="Include cached, managed running Linux guests")
-    config_scan.add_argument("--include-script-content", action="store_true", help="Copy explicitly allowlisted source to local gitignored review state; requires --host")
+    config_scan.add_argument("--include-script-content", action="store_true", help="Copy explicitly allowlisted source to configured destinations or gitignored state; requires --host")
+    config_scan.add_argument("--overwrite-script-content", action="store_true", help="Allow replacing differing files at explicit script target_dir destinations; requires --include-script-content")
     sub.add_parser("report-archive").add_argument("--apply", action="store_true")
     sub.add_parser("state-migrate")
     sub.add_parser("state-check")

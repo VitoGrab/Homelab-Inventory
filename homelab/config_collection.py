@@ -67,7 +67,7 @@ def path_list(value):
     return result
 
 
-def script_options(config, target, review=False):
+def script_options(config, target, review=False, config_path=None):
     section = config.get("host_config", {})
     if not isinstance(section, dict):
         raise ValueError("host_config must be a mapping")
@@ -75,12 +75,40 @@ def script_options(config, target, review=False):
     allow = section.get("script_content_allowlist", {})
     if not isinstance(allow, dict):
         raise ValueError("script_content_allowlist must be a target-to-paths mapping")
-    paths = path_list(allow.get(target["key"], allow.get(target["name"], []))) if review else []
+    requested = allow.get(target["key"], allow.get(target["name"], [])) if review else []
+    if not isinstance(requested, (list, tuple)) or len(requested) > 32:
+        raise ValueError("Script paths must be an explicit list (max 32)")
+    exports = {}
+    destination_files = set()
+    for entry in requested:
+        if isinstance(entry, str):
+            path, target_dir = entry, None
+        elif isinstance(entry, dict) and set(entry) == {"path", "target_dir"}:
+            path, target_dir = entry["path"], entry["target_dir"]
+            if (not isinstance(target_dir, str) or not target_dir.strip()
+                    or any(ord(c) < 32 for c in target_dir) or config_path is None):
+                raise ValueError("Invalid local script target_dir")
+            # Resolve relative to the selected YAML, not the current directory.
+            target_dir = Path(os.path.abspath(Path(config_path).parent / target_dir))
+        else:
+            raise ValueError("Allowlist entries must be paths or path/target_dir mappings")
+        path_list([path])
+        if path in exports:
+            if exports[path] != target_dir:
+                raise ValueError("Conflicting script destinations for one source")
+            continue
+        if target_dir is not None:
+            destination = target_dir / Path(path).name
+            if destination in destination_files:
+                raise ValueError("Multiple scripts have the same local destination")
+            destination_files.add(destination)
+        exports[path] = target_dir
+    paths = list(exports)
     if review and not paths:
         raise ValueError("No explicitly allowed script content for this target")
     if any(not any(Path(p).is_relative_to(Path(r)) and p != r for r in roots) for p in paths):
         raise ValueError("Script content allowlist must be within configured roots")
-    return roots, paths
+    return roots, exports
 
 
 def checked_report(raw, target, hostname, review_paths=()):
@@ -214,3 +242,60 @@ def save_script_review(state_dir, target, report, items):
             if os.path.exists(temporary):
                 os.unlink(temporary)
     return base
+
+
+def save_script_exports(state_dir, target, report, items, exports, overwrite=False):
+    """Export exact allowlisted source; keep legacy and conflicting copies in state."""
+    results = []
+    for item in items:
+        name = item["path"]
+        if item["status"] != "ok":
+            results.append((name, item["status"], None))
+            continue
+        target_dir = exports[name]
+        if target_dir is None:
+            base = save_script_review(state_dir, target, report, [item])
+            results.append((name, "review", base / name.lstrip("/")))
+            continue
+        destination = target_dir / Path(name).name
+        # A local path is authorized by YAML only; never use a remote path as
+        # a directory, nor follow links into another checkout or system path.
+        if target_dir.resolve() != target_dir or destination.is_symlink():
+            raise ValueError("Unsafe local script destination")
+        target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        content = item["content"].encode("utf-8")
+        if destination.exists():
+            if not destination.is_file():
+                raise ValueError("Script destination is not a regular file")
+            if destination.stat().st_size == len(content) and destination.read_bytes() == content:
+                results.append((name, "unchanged", destination))
+                continue
+            if not overwrite:
+                base = save_script_review(state_dir, target, report, [item])
+                results.append((name, "conflict", base / name.lstrip("/")))
+                continue
+        # New source copies are private text, never automatically executable.
+        # os.link installs the fully written temporary file without replacing
+        # a destination created concurrently.
+        fd, temporary = tempfile.mkstemp(prefix=".script-", dir=target_dir)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(content)
+                if overwrite and destination.exists():
+                    if destination.is_symlink() or not destination.is_file():
+                        raise ValueError("Unsafe local script destination")
+                    os.fchmod(stream.fileno(), destination.stat().st_mode & 0o777)
+            if overwrite:
+                os.replace(temporary, destination)
+            else:
+                try:
+                    os.link(temporary, destination)
+                except FileExistsError:
+                    base = save_script_review(state_dir, target, report, [item])
+                    results.append((name, "conflict", base / name.lstrip("/")))
+                    continue
+            results.append((name, "exported", destination))
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+    return results

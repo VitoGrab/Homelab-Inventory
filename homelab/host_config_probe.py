@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Read-only, standard-library host configuration probe for Debian-derived hosts.
 
-Only selected settings and file metadata leave the host; never emit raw files,
-command arguments from cron, credentials, environment variables or ROM data.
+Only selected settings and file metadata leave the host by default. Exact,
+bounded text sources require explicit review paths; never emit arbitrary raw
+files, command arguments from cron, credentials, environment variables or ROM data.
 """
 import argparse
 import hashlib
@@ -473,7 +474,7 @@ def script_candidate(path):
         return False
 
 
-def inventory_files(root, script_roots=DEFAULT_SCRIPT_ROOTS):
+def inventory_files(root, script_roots=DEFAULT_SCRIPT_ROOTS, review_paths=()):
     entries, sources = {}, {}
     scopes = (*SCOPES, *((path, True, "scripts") for path in script_roots))
     for scope, recursive, kind in scopes:
@@ -483,7 +484,11 @@ def inventory_files(root, script_roots=DEFAULT_SCRIPT_ROOTS):
             name = "/" + path.relative_to(root).as_posix()
             if not safe_path(name) or any(p.startswith(".") for p in path.relative_to(root).parts):
                 continue
-            if kind == "scripts" and scope != "/etc/pve/scripts" and not script_candidate(path):
+            # Supporting configuration is collected only for exact opt-in
+            # paths, not by scanning every .conf in /root.
+            requested_config = name in review_paths and path.suffix == ".conf"
+            if (kind == "scripts" and scope != "/etc/pve/scripts"
+                    and not script_candidate(path) and not requested_config):
                 continue
             if kind == "apt" and path.suffix not in (".list", ".sources"):
                 continue
@@ -724,6 +729,9 @@ def review_scripts(root, entries, requested):
             result.append({"path": name, "status": "not_discovered"})
             continue
         path = root / name.lstrip("/")
+        if path.resolve() != root.resolve() / name.lstrip("/"):
+            result.append({"path": name, "status": "not_discovered"})
+            continue
         if item.get("size_bytes", 0) > MAX_SCRIPT_REVIEW:
             result.append({"path": name, "status": "too_large"})
             continue
@@ -737,7 +745,7 @@ def review_scripts(root, entries, requested):
 
 
 def probe(root, hostname, platform, script_roots=DEFAULT_SCRIPT_ROOTS, review_paths=()):
-    entries, sources = inventory_files(root, script_roots)
+    entries, sources = inventory_files(root, script_roots, review_paths)
     status, conffiles, packages = package_conffiles()
     ownership_ok, owners = package_owners(entries) if status == "ok" else (False, {})
     classify(root, entries, sources, conffiles, owners, ownership_ok)
@@ -796,6 +804,9 @@ def main():
     for paths in (script_roots, review_paths):
         if not isinstance(paths, list) or len(paths) > 32 or any(not safe_path(p) or not p.startswith("/") or p == "/" or str(Path(p)) != p or any(x.startswith(".") for x in Path(p).parts) for p in paths):
             return 2
+    if any(not any(Path(p).is_relative_to(Path(r)) and p != r for r in script_roots)
+           for p in review_paths):
+        return 2
     print(json.dumps(probe(root, args.hostname, platform, script_roots, review_paths), ensure_ascii=True, sort_keys=True))
     return 0
 

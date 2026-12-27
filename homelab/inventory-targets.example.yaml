@@ -122,5 +122,13 @@ host_config:
     - /usr/local/bin
     - /usr/local/sbin
   # Empty by default. Populate only after reviewing the intended file paths;
-  # source retrieval also requires --host and --include-script-content.
+  # Source retrieval also requires --host and --include-script-content.
+  # String entries retain the gitignored review state. Optionally specify
+  # path and target_dir (local, relative to this YAML) for direct export.
+  # Explicit .conf supporting files are allowed; differing exports require
+  # --overwrite-script-content to replace an existing file.
   script_content_allowlist: {}
+  #   pve01:
+  #     - /root/example.sh
+  #     - path: /root/pcie_map.conf
+  #       target_dir: ../../homelab/host-config/scripts/pve01

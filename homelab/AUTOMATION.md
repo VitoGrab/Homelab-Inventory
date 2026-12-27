@@ -694,27 +694,53 @@ host_config:
   script_content_allowlist:
     pve01:
       - /etc/pve/scripts/example.sh
+      - path: /etc/pve/scripts/host_backup.sh
+        target_dir: ../../homelab/host-config/scripts/shared
+      - path: /root/pcie_map.conf
+        target_dir: ../../homelab/host-config/scripts/pve01
 ```
 
 A target may override `script_roots` with its own explicit path list. Paths
 must be exact absolute paths (no globs/traversal); a source allowlist entry
 must be within the selected roots and independently discovered as a regular
-file. Ordinary collection returns metadata only. For a manually selected
+file. Non-executable .conf supporting files outside the shared script tree
+are included only when explicitly requested in this allowlist; the ordinary
+recursive scan does not collect every .conf in /root. Ordinary collection
+returns metadata only. For a manually selected
 host, explicitly opt in to retrieving the exact allowlisted source:
 
 ```bash
 ../.venv/bin/python collect-inventory.py collect-config --host pve01 --include-script-content
 ```
 
-Source is written as private non-executable files under
+Plain string entries are written as private non-executable files under
 `homelab/state/host-config-script-review/<hostname>-<platform>/` inside the
 tooling checkout. This directory is gitignored. The original source path is
-preserved beneath the review folder. Contents are accepted only when the
+preserved beneath the review folder. A mapping with `path` and `target_dir`
+instead exports the source basename directly into the specified local directory,
+resolved relative to the inventory YAML (absolute local paths also work).
+Different hosts can therefore export the same filename into different
+directories. New files are private and non-executable; identical existing
+files are left unchanged. If a target differs, the existing file is preserved
+and the incoming copy is written into the review state with a conflict message.
+After reviewing the conflict, explicitly request replacement with:
+
+```bash
+../.venv/bin/python collect-inventory.py collect-config --host pve01 --include-script-content --overwrite-script-content
+```
+
+This overwrites differing destinations for that host only and preserves an
+existing file's permission bits. Same-name collisions within one host's
+destinations and symlink destinations are rejected. The collector does not
+commit, deploy, execute or delete source files.
+
+Contents are accepted only when the
 observed SHA-256 matches and the source is bounded UTF-8 text. Failed,
 absent or out-of-scope paths are reported, not substituted. Raw source never
-enters the inventory YAML. Source review may contain secrets from user scripts:
-review locally, remove secrets and only then promote appropriate files into
-the documentation repository. Do not copy the whole review directory into Git.
+enters the inventory YAML. Source export may contain secrets from user scripts:
+use explicit destinations only for sources approved for storage in the
+documentation repository, and review the Git diff before committing.
+Do not copy the whole review directory into Git.
 
 ### Package drift
 
@@ -739,8 +765,9 @@ artifacts, SHA-256 is available for comparing content without committing it.
 The collector is deliberately not a full backup or config-management tool.
 It never copies /etc recursively, credentials, raw Postfix configuration,
 arbitrary systemd/cron command lines, environment settings, private keys or
-actual ROM contents. Script contents are excluded from all Git-bound reports;
-only the explicit local-review action described above may retrieve allowlisted source. Some unknown settings are represented by file
+actual ROM contents. Script contents are excluded from all inventory reports;
+only the explicit source-review/export action described above may retrieve
+allowlisted source. Some unknown settings are represented by file
 metadata or omitted; in particular a modification of a redacted command
 argument at the same file size may not change the report. Source availability
 is explicit; optional commands such as driverctl or postconf may be absent.

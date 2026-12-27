@@ -106,6 +106,24 @@ class ProbeTests(unittest.TestCase):
         source.write_text("changed")
         self.assertEqual(probe.review_scripts(self.root, entries, ["/root/custom/nested/no-vm.sh"])[0]["status"], "unreadable_or_changed")
 
+    def test_explicit_config_review(self):
+        source = self.file("/root/pcie_map.conf", "[slot]\nbus=00:01.0\n")
+        self.file("/root/unrelated.conf", "not requested")
+        self.file("/root/private.conf", "not allowed")
+        self.file("/root/.hidden/pcie_map.conf", "hidden")
+        link = self.root / "root/linked.conf"
+        link.symlink_to(source)
+        default, _ = probe.inventory_files(self.root)
+        self.assertNotIn("/root/pcie_map.conf", default)
+        paths = ["/root/pcie_map.conf", "/root/private.conf",
+                 "/root/.hidden/pcie_map.conf", "/root/linked.conf"]
+        entries, _ = probe.inventory_files(self.root, review_paths=paths)
+        self.assertIn(paths[0], entries)
+        self.assertNotIn("/root/unrelated.conf", entries)
+        result = probe.review_scripts(self.root, entries, paths)
+        self.assertEqual(result[0]["content"], source.read_text())
+        self.assertTrue(all(x["status"] == "not_discovered" for x in result[1:]))
+
     def test_new_configuration_fields(self):
         module = probe.settings("modprobe", "/etc/modprobe.d/zfs.conf", "options zfs zfs_arc_max=4294967296")
         self.assertEqual(module[0]["known_options"], ["zfs_arc_max=4294967296"])
@@ -232,10 +250,12 @@ class ControllerTests(unittest.TestCase):
 
     def test_review_allowlist_and_never_report_source(self):
         config = {"host_config": {"script_roots": ["/root"], "script_content_allowlist": {"pve-test": ["/root/one.sh"]}}}
-        roots, paths = controller.script_options(config, self.target(), True)
+        roots, exports = controller.script_options(config, self.target(), True)
+        paths = list(exports)
         self.assertEqual(roots, ["/root"])
         self.assertEqual(paths, ["/root/one.sh"])
-        self.assertEqual(controller.script_options(config, self.target(), False)[1], [])
+        self.assertEqual(exports, {"/root/one.sh": None})
+        self.assertEqual(controller.script_options(config, self.target(), False)[1], {})
         with self.assertRaises(ValueError):
             controller.script_options({"host_config": {"script_roots": ["/"]}}, self.target())
         content = "echo test\n"
@@ -255,6 +275,58 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(script.stat().st_mode & 0o777, 0o600)
             controller.save_report(base / "report.yaml", report)
             self.assertNotIn(content, (base / "report.yaml").read_text())
+
+    def test_explicit_export_destinations(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            path = base / "config" / "inventory-targets.yaml"
+            target_dir = base / "host-config" / "scripts"
+            allowlist = [{"path": "/root/pcie_map.conf", "target_dir": "../host-config/scripts"},
+                         "/root/one.sh"]
+            config = {"host_config": {"script_content_allowlist": {"pve-test": allowlist}}}
+            roots, exports = controller.script_options(config, self.target(), True, path)
+            self.assertEqual(exports, {"/root/pcie_map.conf": target_dir, "/root/one.sh": None})
+            state = base / "state"
+            items = [{"path": "/root/pcie_map.conf", "status": "ok", "content": "[slot]\n"},
+                     {"path": "/root/one.sh", "status": "ok", "content": "echo hi\n"}]
+            save = lambda overwrite=False: controller.save_script_exports(
+                state, self.target(), self.report(), items, exports, overwrite)
+            result = save()
+            destination = target_dir / "pcie_map.conf"
+            self.assertEqual(result[0], (items[0]["path"], "exported", destination))
+            self.assertEqual(destination.read_text(), "[slot]\n")
+            self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(result[1][1], "review")
+            self.assertEqual(result[1][2].read_text(), "echo hi\n")
+            self.assertEqual(save()[0][1], "unchanged")
+            destination.write_text("curated\n")
+            destination.chmod(0o755)
+            conflict = save()[0]
+            self.assertEqual(conflict[1], "conflict")
+            self.assertEqual(conflict[2].read_text(), "[slot]\n")
+            self.assertEqual(destination.read_text(), "curated\n")
+            self.assertEqual(save(True)[0][1], "exported")
+            self.assertEqual(destination.read_text(), "[slot]\n")
+            self.assertEqual(destination.stat().st_mode & 0o777, 0o755)
+            destination.unlink()
+            destination.symlink_to(result[1][2])
+            with self.assertRaises(ValueError):
+                save(True)
+            self.assertEqual(result[1][2].read_text(), "echo hi\n")
+
+    def test_invalid_export_destinations(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "config.yaml"
+            for entries in (
+                [{"path": "/root/a.sh", "target_dir": "scripts"},
+                 {"path": "/root/sub/a.sh", "target_dir": "scripts"}],
+                [{"path": "/root/a.sh", "target_dir": ""}],
+                [{"path": "/etc/elsewhere/a.sh", "target_dir": "scripts"}],
+                [{"path": "/root/private.conf", "target_dir": "scripts"}],
+            ):
+                config = {"host_config": {"script_content_allowlist": {"pve-test": entries}}}
+                with self.assertRaises(ValueError):
+                    controller.script_options(config, self.target(), True, path)
 
     def test_default_selectors(self):
         targets = {"pve-test": self.target(), "unraid": {**self.target(), "name": "unraid", "platform": "unraid"},
