@@ -839,8 +839,8 @@ emit(json.load(sys.stdin), 4)
         probe nvidia_gpu nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
     fi
     echo 'storage:'
-    probe block_devices lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINTS,MODEL,TRAN
-    probe block_devices_json lsblk --json --bytes -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINTS,MODEL,TRAN
+    probe block_devices lsblk --sort NAME --tree -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINTS,MODEL,TRAN
+    probe block_devices_json lsblk --json --bytes --sort NAME --tree -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINTS,MODEL,TRAN
     probe filesystem_usage df -hT
     probe mounts findmnt -r -o TARGET,SOURCE,FSTYPE
     probe zfs_pools zpool list -o name,size,alloc,free,health

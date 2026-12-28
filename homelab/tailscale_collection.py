@@ -1,6 +1,7 @@
 """Read-only inventory from explicitly configured Tailscale observers."""
 from datetime import datetime, timezone
 import json
+import report_normalization
 import os
 from pathlib import Path
 import re
@@ -133,7 +134,7 @@ def normalize_node(raw, suffix, is_self=False):
     for source, target in LISTS.items():
         value = raw.get(source)
         if isinstance(value, list) and all(isinstance(x, str) for x in value):
-            node[target] = value
+            node[target] = report_normalization.sort_strings(value)
     dns_name = node.get("dns_name", "").rstrip(".").lower()
     # DNS scope is an observation, not proof of ownership or authorization.
     node["dns_scope"] = (
@@ -213,6 +214,7 @@ def collect(timeout, expected=None, container=None):
 
 
 def publish(path, report):
+    report = report_normalization.normalize_report(report)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp = tempfile.mkstemp(prefix=".tailscale-", suffix=".tmp", dir=path.parent)
     try:

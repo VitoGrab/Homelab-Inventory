@@ -97,6 +97,7 @@ updated submodule pointer in the parent repository.
 - `homelab/homelab-inventory-linux.sh`: Bash collector for Unraid, TrueNAS SCALE, Proxmox VE, and Debian, including guest systems.
 - `homelab/homelab-inventory-windows.ps1`: PowerShell collector for Windows desktops, servers, and Hyper-V hosts/guests.
 - [Remote Windows collection](homelab/WINDOWS.md) over WinRM (Stage 7 completed; LAN and Tailnet validated).
+- [Deterministic report normalization](homelab/AUTOMATION.md#report-normalization) for controller-published YAML and Tailscale JSON reports.
 - `homelab/HOST_NOTES_TEMPLATE.md`: Manual context for each host: ownership, role, dependencies, backups, limitations, and decisions.
 
 No additional packages are installed, no services are restarted, and no infrastructure settings are changed. Only the requested output file is written.

@@ -155,12 +155,8 @@ follows:
 
 1. Tailscale inventory integration (Stage 6, completed).
 2. Remote Windows collection exclusively through WinRM (Stage 7, completed; LAN and Tailnet validated).
-3. Deterministic inventory report normalization (planned follow-up): sort only
-   order-insensitive collections by stable, section-specific identity keys
-   before serialization to reduce Git diff noise. Preserve order-sensitive
-   lists (boot order, firewall rules, DNS priority) and duplicate records.
-   Add permutation-invariance tests and normalize existing reports in a
-   separate commit. No implementation is included in Stage 7.
+3. Deterministic inventory report normalization (completed follow-up to Stage 7).
+   See [report normalization](#report-normalization).
 4. Controlled refresh of stopped VMs and LXCs (Stage 7b).
 5. Notifications (Stage 8).
 6. Scheduled collection and systemd timers (Stage 9).
@@ -170,6 +166,52 @@ no private deployment history. Operators can use external configuration files;
 full runtime-state path decoupling remains a future improvement.
 
 Full collection is planned monthly; no automatic git push.
+
+## Report normalization
+
+All controller-published Windows, Linux (including PVE, PBS, Unraid and
+TrueNAS), HAOS, host-configuration YAML reports and Tailscale JSON snapshots
+are normalized automatically just before atomic publication. There is no
+new target configuration or extra command-line flag. The report schema,
+filenames, timestamps, identity checks and all measured values are retained.
+
+The normalizer uses explicit schema paths and stable identity fields, rather
+than sorting every array. Examples include PnP/PCI/USB devices, disks,
+volumes, adapters, installed programs, services, Docker containers and
+their mounts/networks/ports, virtual guests, storage mappings, PBS stores
+and jobs, HAOS interfaces/add-ons, discovered configuration files, ROMs,
+and Tailscale device observations. Mapping keys and serialization are
+deterministic; ties use full record contents without removing duplicates.
+
+Some Linux probes contain plain command output rather than structured YAML.
+Only recognized flat tables/rows (PCI, USB, interface summaries, package
+and service lists, filesystem usage, ZFS lists, PVE storage and replication
+jobs, and listening sockets) are reordered, with their headings and values
+preserved. The embedded lsblk JSON device tree is sorted among siblings;
+the lsblk text probe requests name-sorted tree output at collection time.
+Other text is preserved verbatim (including errors). In particular,
+arbitrary unknown lists, boot order, DNS server order, route order, ZFS and
+mount trees, kernel arguments, repeated guest settings, mapping alternatives,
+and host configuration directives are not reordered. Changes to timestamps,
+usage, PIDs, or other real observations still appear in Git.
+
+For previously saved reports, run a separate offline normalization pass
+from the deployment root. The default operation is a dry-run; use
+`--apply` to rewrite only recognized reports in the configured output root:
+
+```bash
+tools/.venv/bin/python tools/homelab/report_normalization.py --root homelab/inventory
+tools/.venv/bin/python tools/homelab/report_normalization.py --root homelab/inventory --apply
+```
+
+This does not connect to any target, update discovery state, change host
+configuration, or touch exported scripts. Stop active collectors while
+performing a migration. Every report is preflighted before writes, and
+each replacement is atomic. An unknown format or duplicate YAML/JSON
+mapping key is rejected rather than silently dropping data. Review and
+commit the one-time ordering/formatting changes separately. Subsequent
+normalization is idempotent. Standalone collection output can be migrated
+using the same offline command after placing it in the inventory tree.
 
 ### Generic configurable Kept collector (Stage 5d, implemented)
 

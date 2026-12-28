@@ -8,6 +8,7 @@ import shlex
 import tempfile
 
 import yaml
+import report_normalization
 from router_discovery import MAC
 
 SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -132,11 +133,14 @@ def report_path(root, target, report):
 
 
 def atomic_report(path, raw):
+    # Normalize only verified inventory at the publication boundary. A failure
+    # must leave the previous report untouched.
+    normalized = report_normalization.normalize_yaml(raw)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp = tempfile.mkstemp(prefix=".inventory-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(raw.rstrip() + "\n")
+            handle.write(normalized)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp, path)
