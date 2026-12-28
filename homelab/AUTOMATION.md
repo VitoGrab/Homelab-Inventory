@@ -2,7 +2,7 @@
 
 The controller checks connectivity, authentication and privileges, discovers
 Proxmox, Unraid and TrueNAS guests, and updates verified inventory reports.
-Windows remote collection is implemented for pilot validation via WinRM.
+Windows remote collection over WinRM is implemented and LAN pilot validated; Tailnet validation is pending.
 No guests are started and active scanning stays opt-in.
 
 ## Setup on inventory controller
@@ -83,7 +83,7 @@ Example only (replace the address with a verified reachable hostname):
 ```
 
 Add entries under targets in inventory-targets.yaml. The initial configuration
-contains documented hosts and guest policies. Windows targets use the WinRM adapter (pilot validation pending); see
+contains documented hosts and guest policies. Windows targets use the WinRM adapter (LAN pilot validated); see
 [WINDOWS.md](WINDOWS.md). External TrueNAS is disabled by default. Guest WLAN discovery is prohibited; network
 scanning remains disabled pending verified segment/interface allowlists.
 
@@ -154,7 +154,7 @@ are covered by the existing stages. The remaining planned work is ordered as
 follows:
 
 1. Tailscale inventory integration (Stage 6, completed).
-2. Remote Windows collection exclusively through WinRM (Stage 7, implemented; live pilot pending).
+2. Remote Windows collection exclusively through WinRM (Stage 7, LAN pilot validated; Tailnet pilot pending).
 3. Controlled refresh of stopped VMs and LXCs (Stage 7b).
 4. Notifications (Stage 8).
 5. Scheduled collection and systemd timers (Stage 9).
