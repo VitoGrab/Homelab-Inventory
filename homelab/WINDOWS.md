@@ -1,8 +1,10 @@
 # Remote Windows inventory (Stage 7)
 
-Status: implemented; live LAN pilot succeeded with verified HTTPS, local
-accounts and a personal Microsoft account. Tailnet connectivity is pending
-validation. No Windows settings are changed by the collector.
+Status: Stage 7 complete. Live collection over verified HTTPS was validated
+on LAN with local and personal Microsoft accounts, and an operator confirmed
+full Windows inventory collection over Tailscale on an additional workstation
+using a personal Microsoft account. No Windows settings are changed by the
+collector. Stage 7b (guest power management) is not part of this release.
 
 ## Design
 
@@ -266,13 +268,23 @@ Docker Desktop may not be visible in the remoting session.
 
 ## Pilot acceptance
 
+The LAN pilot produced administrator-level reports from three Windows systems;
+both VM identities matched the hypervisor MAC addresses. Installed program
+inventory was collected. A fourth, independently configured Windows workstation
+was successfully collected over the Tailnet (operator-confirmed). The setup
+script supports more than one explicit controller address and scoped HTTPS
+access on the Tailscale interface. No guest power-state changes are included.
+
+Use the following checklist for future target onboarding:
+
 1. Check one running, explicitly selected target with verified TLS.
 2. Confirm hostname, MAC for a VM, and administrator token.
 3. Collect and compare the report with the standalone report.
 4. Test Microsoft account authentication separately; record success or
    the actual failure status (no passwords).
 5. Confirm failed authentication does not replace a report.
-6. Only then consider Stage 7b (start/collect/restore initial power state).
+6. For a remote-only target, confirm the route is via Tailscale and perform
+   a complete inventory collection with certificate validation enabled.
 
 References:
 - [WinRM HTTPS setup](https://learn.microsoft.com/en-us/troubleshoot/windows-client/system-management-components/configure-winrm-for-https)

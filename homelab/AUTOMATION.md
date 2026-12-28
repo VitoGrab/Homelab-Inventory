@@ -2,7 +2,7 @@
 
 The controller checks connectivity, authentication and privileges, discovers
 Proxmox, Unraid and TrueNAS guests, and updates verified inventory reports.
-Windows remote collection over WinRM is implemented and LAN pilot validated; Tailnet validation is pending.
+Windows remote collection over WinRM is complete (Stage 7; live LAN and Tailnet collection validated).
 No guests are started and active scanning stays opt-in.
 
 ## Setup on inventory controller
@@ -83,7 +83,7 @@ Example only (replace the address with a verified reachable hostname):
 ```
 
 Add entries under targets in inventory-targets.yaml. The initial configuration
-contains documented hosts and guest policies. Windows targets use the WinRM adapter (LAN pilot validated); see
+contains documented hosts and guest policies. Windows targets use the WinRM adapter (LAN and Tailnet validated); see
 [WINDOWS.md](WINDOWS.md). External TrueNAS is disabled by default. Guest WLAN discovery is prohibited; network
 scanning remains disabled pending verified segment/interface allowlists.
 
@@ -154,10 +154,16 @@ are covered by the existing stages. The remaining planned work is ordered as
 follows:
 
 1. Tailscale inventory integration (Stage 6, completed).
-2. Remote Windows collection exclusively through WinRM (Stage 7, LAN pilot validated; Tailnet pilot pending).
-3. Controlled refresh of stopped VMs and LXCs (Stage 7b).
-4. Notifications (Stage 8).
-5. Scheduled collection and systemd timers (Stage 9).
+2. Remote Windows collection exclusively through WinRM (Stage 7, completed; LAN and Tailnet validated).
+3. Deterministic inventory report normalization (planned follow-up): sort only
+   order-insensitive collections by stable, section-specific identity keys
+   before serialization to reduce Git diff noise. Preserve order-sensitive
+   lists (boot order, firewall rules, DNS priority) and duplicate records.
+   Add permutation-invariance tests and normalize existing reports in a
+   separate commit. No implementation is included in Stage 7.
+4. Controlled refresh of stopped VMs and LXCs (Stage 7b).
+5. Notifications (Stage 8).
+6. Scheduled collection and systemd timers (Stage 9).
 
 Stage 5d (generic Kept collector) is implemented. Stage 5c established a separate tooling repository with generic examples and
 no private deployment history. Operators can use external configuration files;
