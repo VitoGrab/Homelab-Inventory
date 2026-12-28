@@ -51,13 +51,17 @@ targets:
       lan_bridge: br-lan
       wifi_interfaces: []
 
-  # Reserved for the future WinRM adapter; remote Windows collection is not
-  # implemented yet. The standalone PowerShell collector is available.
+  # WinRM uses HTTPS and verified certificates by default. See WINDOWS.md.
   desktop01:
-    address: 192.0.2.40
+    address: desktop01.example.test
+    expected_hostname: desktop01
     credentials: WINDOWS
     transport: winrm
     role: workstation
+    winrm:
+      scheme: https
+      account: local
+      # ca_cert: winrm-ca.pem
 
 # Guest keys are <hypervisor scope>:<VMID> for Proxmox.
 # Use managed only for guests explicitly approved for internal collection.
@@ -73,6 +77,17 @@ guests:
     address: 192.0.2.51
     policy: managed
     enabled: false
+
+  lab-pve:102:
+    name: win11vm
+    address: win11vm.example.test
+    policy: managed
+    enabled: false
+    transport: winrm
+    credentials: WINDOWS
+    winrm:
+      scheme: https
+      account: local
 
   lab-pve:200:
     name: test-vm

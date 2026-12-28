@@ -21,7 +21,7 @@ def output_root(config, config_path):
     return (config_path.parent / raw).resolve()
 
 
-def plans(config, targets, hv, registry, since=None, manual=False):
+def plans(config, targets, hv, registry, since=None, manual=False, transport="ssh"):
     """Select cached guests, optionally requiring fresh discovery observations."""
     result = []
     nested = {t["parent_guest"]: t for t in targets.values() if t.get("parent_guest")}
@@ -29,7 +29,7 @@ def plans(config, targets, hv, registry, since=None, manual=False):
     for name, target in targets.items():
         if target.get("parent_guest"):
             continue
-        if target["enabled"] and target["transport"] == "ssh" and target.get("role") not in ("router", "access-point", "switch"):
+        if target["enabled"] and target["transport"] == transport and target.get("role") not in ("router", "access-point", "switch"):
             if target.get("collect", True):
                 node = hv.get("nodes", {}).get(name, {})
                 status = str(node.get("status", "")).upper()
@@ -53,7 +53,7 @@ def plans(config, targets, hv, registry, since=None, manual=False):
             print(f"{key}: SKIPPED — no verified guest MAC configuration")
             continue
         target = {**config.get("defaults", {}), **nested.get(key, {}), **override}
-        if target.get("transport", "ssh") != "ssh" or not target.get("enabled", True):
+        if target.get("transport", "ssh") != transport or not target.get("enabled", True):
             continue
         name = override.get("name") or guest["name"]
         macs = {m.upper() for m in guest["macs"]}
@@ -83,7 +83,7 @@ def plans(config, targets, hv, registry, since=None, manual=False):
                 continue
             address = ranked[0]
         target.update(name=name, address=address, key="guest:" + key, parent_host=guest["node"],
-                      instance_id=key, expected_macs=macs, transport="ssh", target_name=nested.get(key, {}).get("name"),
+                      instance_id=key, expected_macs=macs, transport=transport, target_name=nested.get(key, {}).get("name"),
                       parent_host_source="refreshed_discovery" if since is not None else "cached_discovery")
         result.append(target)
     return result

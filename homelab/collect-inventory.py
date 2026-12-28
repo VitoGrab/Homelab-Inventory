@@ -21,6 +21,7 @@ import device_registry
 import registry_lifecycle as lifecycle
 import state_store
 import linux_collection
+import windows_collection
 import config_collection
 import haos_collection
 import tailscale_collection
@@ -40,6 +41,12 @@ def load_config(path):
     for name, overrides in data["targets"].items():
         target = {**defaults, **overrides}
         target["address"] = overrides.get("address", name)
+        target["name"] = name
+        target.setdefault("transport", "ssh")
+        target.setdefault("enabled", True)
+        if target["transport"] == "winrm":
+            target["credentials"] = overrides.get("credentials", "WINDOWS")
+            target = windows_collection.normalized_target(target, path, overrides.get("port"))
         if not isinstance(target["address"], str) or not target["address"].strip():
             raise ValueError(f"{name}: invalid address")
         if not re.fullmatch(r"[A-Z][A-Z0-9_]*", target["credentials"]):
@@ -102,6 +109,14 @@ def run_command(client, command, timeout, password=None, max_output=1024 * 1024)
 def check_target(target, secrets):
     if not target["enabled"]:
         return "SKIPPED", "Disabled in configuration"
+    if target["transport"] == "winrm":
+        try:
+            hostname, _ = windows_collection.probe({**target, "key": "target:" + target["name"]}, secrets)
+            return "OK", f"hostname={hostname!r}, administrator=True; WinRM"
+        except windows_collection.WindowsError as exc:
+            return exc.status, str(exc)
+        except (ValueError, KeyError, TypeError, OSError):
+            return "CONFIG_ERROR", "Invalid WinRM configuration or worker failed"
     if target["transport"] != "ssh":
         return "SKIPPED", "Transport not implemented yet: " + target["transport"]
     prefix = target["credentials"]
@@ -824,6 +839,68 @@ def collect_linux(args, targets, secrets):
 
 
 
+def collect_windows(args, targets, secrets, check_only=False):
+    config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+    root = linux_collection.output_root(config, args.config)
+    state_dir = BASE / "state"
+    state_dir.mkdir(mode=0o700, exist_ok=True)
+    with (state_dir / "collection.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        hv, registry, archive = state_store.load(state_dir)
+        physical = args.host and any(not t.get("parent_guest") and args.host in (name, "target:" + name)
+                                     for name, t in targets.items())
+        since = utc_now() if args.refresh and not physical else None
+        failed = False
+        if since:
+            failed = bool(discover_hypervisors(targets, secrets, args.config))
+            hv, registry, archive = state_store.load(state_dir)
+        plans = windows_collection.select_plans(config, targets, hv, registry, args.config, args.host, since)
+        if not plans:
+            print("No eligible running Windows target matched; discover running guests first")
+            return 1
+        completed = 0
+        for target in plans:
+            key = target["key"]
+            if key in archive["devices"] or registry["devices"].get(key, {}).get("lifecycle") in ("retired", "merged", "replaced"):
+                print(f"{key}: SKIPPED — retired or archived")
+                continue
+            try:
+                if check_only:
+                    hostname, _ = windows_collection.probe(target, secrets)
+                    print(f"{key}: OK — hostname={hostname!r}, administrator=True")
+                else:
+                    raw, report, macs = windows_collection.collect(
+                        target, secrets, BASE / "homelab-inventory-windows.ps1")
+                    path = windows_collection.report_path(root, target, report)
+                    with (state_dir / "registry.lock").open("a") as registry_lock:
+                        fcntl.flock(registry_lock, fcntl.LOCK_EX)
+                        _, registry, archive = state_store.load(state_dir)
+                        if key in archive["devices"] or registry["devices"].get(key, {}).get("lifecycle") in ("retired", "merged", "replaced"):
+                            raise ValueError("Device retired during collection")
+                        for doc in (registry, archive):
+                            for other, device in doc["devices"].items():
+                                if other != key and device.get("report_path") == str(path):
+                                    raise ValueError("Report path belongs to another device")
+                        windows_collection.verify_existing_report(path, report)
+                        linux_collection.atomic_report(path, raw)
+                        linux_collection.correlate_host(registry, target, macs)
+                        if key in registry["devices"]:
+                            registry["devices"][key]["report_path"] = str(path)
+                            registry["devices"][key]["report_last_success"] = utc_now()
+                        state_store.save_registry(state_dir, registry, archive)
+                    print(f"{key}: OK — {path}")
+                completed += 1
+            except windows_collection.WindowsError as exc:
+                print(f"{key}: {exc.status} — {exc}; retaining last report")
+                failed = True
+            except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError, sqlite3.Error) as exc:
+                detail = str(exc) if type(exc) is ValueError else type(exc).__name__
+                print(f"{key}: COLLECTION_ERROR — {detail}; retaining last report")
+                failed = True
+        print(f"Windows {'check' if check_only else 'collection'}: {completed}/{len(plans)} successful")
+        return int(failed or not completed)
+
+
 def collect_config(args, targets, secrets):
     """Collect selected host configurations without modifying the device registry."""
     config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
@@ -1009,6 +1086,10 @@ def main():
     ts_options.add_argument("--no-tailscale", dest="tailscale", action="store_false",
                             help="Disable the Tailscale identity probe and binding")
     collection.set_defaults(tailscale=True)
+    for action in ("winrm-check", "collect-windows"):
+        command = sub.add_parser(action)
+        command.add_argument("--host")
+        command.add_argument("--refresh", action="store_true", help="Refresh hypervisor discovery before selecting running guests")
     config_scan = sub.add_parser("collect-config", help="Collect selected local configuration and package drift")
     config_scan.add_argument("--host")
     config_scan.add_argument("--include-guests", action="store_true", help="Include cached, managed running Linux guests")
@@ -1076,7 +1157,7 @@ def main():
             return 1
     try:
         targets = load_config(args.config)
-        if getattr(args, "host", None) and args.action not in ("collect-linux", "collect-config"):
+        if getattr(args, "host", None) and args.action not in ("collect-linux", "collect-config", "collect-windows", "winrm-check"):
             if args.host not in targets:
                 parser.error("Unknown target: " + args.host)
             targets = {args.host: targets[args.host]}
@@ -1088,6 +1169,13 @@ def main():
     except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError, sqlite3.Error):
         print("Invalid configuration or credentials file permissions", file=sys.stderr)
         return 2
+    if args.action in ("collect-windows", "winrm-check"):
+        try:
+            return collect_windows(args, targets, secrets, args.action == "winrm-check")
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, yaml.YAMLError) as exc:
+            detail = str(exc) if type(exc) is ValueError else type(exc).__name__
+            print(f"Windows collection: ERROR — {detail}", file=sys.stderr)
+            return 1
     if args.action == "collect-config":
         try:
             return collect_config(args, targets, secrets)

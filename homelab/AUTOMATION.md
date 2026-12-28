@@ -1,8 +1,9 @@
-# Inventory automation — Stages 1–6
+# Inventory automation — Stages 1–7
 
-The existing Linux and Windows collectors remain unchanged. The current implementation
-checks SSH connectivity, authentication, privileges and discovers Proxmox, Unraid and TrueNAS guests. No inventory reports
-are overwritten, no guests are started, and no networks are scanned.
+The controller checks connectivity, authentication and privileges, discovers
+Proxmox, Unraid and TrueNAS guests, and updates verified inventory reports.
+Windows remote collection is implemented for pilot validation via WinRM.
+No guests are started and active scanning stays opt-in.
 
 ## Setup on inventory controller
 
@@ -82,8 +83,8 @@ Example only (replace the address with a verified reachable hostname):
 ```
 
 Add entries under targets in inventory-targets.yaml. The initial configuration
-contains documented hosts and guest policies. Windows targets are listed but
-skipped until WinRM is implemented. External TrueNAS is disabled by default. Guest WLAN discovery is prohibited; network
+contains documented hosts and guest policies. Windows targets use the WinRM adapter (pilot validation pending); see
+[WINDOWS.md](WINDOWS.md). External TrueNAS is disabled by default. Guest WLAN discovery is prohibited; network
 scanning remains disabled pending verified segment/interface allowlists.
 
 ## Proxmox discovery
@@ -153,7 +154,7 @@ are covered by the existing stages. The remaining planned work is ordered as
 follows:
 
 1. Tailscale inventory integration (Stage 6, completed).
-2. Remote Windows collection exclusively through WinRM (Stage 7).
+2. Remote Windows collection exclusively through WinRM (Stage 7, implemented; live pilot pending).
 3. Controlled refresh of stopped VMs and LXCs (Stage 7b).
 4. Notifications (Stage 8).
 5. Scheduled collection and systemd timers (Stage 9).

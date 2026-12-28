@@ -49,7 +49,7 @@ Confirm with `python -c "import sys; print(sys.executable)"` and
 ## Example configurations
 
 - [Infrastructure targets](homelab/inventory-targets.example.yaml):
-  a small Proxmox-based lab, NAS, Linux server, router and planned Windows
+  a small Proxmox-based lab, NAS, Linux server, router and Windows
   collection. All example targets and active network scans are disabled.
 - [SSH credentials](homelab/.env.example): shared template with empty passwords.
 - [Kept targets](kept/kept-targets.example.yaml): local or remote database
@@ -96,6 +96,7 @@ updated submodule pointer in the parent repository.
 
 - `homelab/homelab-inventory-linux.sh`: Bash collector for Unraid, TrueNAS SCALE, Proxmox VE, and Debian, including guest systems.
 - `homelab/homelab-inventory-windows.ps1`: PowerShell collector for Windows desktops, servers, and Hyper-V hosts/guests.
+- [Remote Windows collection](homelab/WINDOWS.md) over WinRM (Stage 7 pilot; live validation pending).
 - `homelab/HOST_NOTES_TEMPLATE.md`: Manual context for each host: ownership, role, dependencies, backups, limitations, and decisions.
 
 No additional packages are installed, no services are restarted, and no infrastructure settings are changed. Only the requested output file is written.

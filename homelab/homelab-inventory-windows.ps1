@@ -3,6 +3,7 @@
 param(
     [string]$OutputDirectory = (Get-Location).Path,
     [switch]$NoDocker,
+    [switch]$OutputToStdout,
     [switch]$IncludePrograms,
     [string]$ParentHost = "",
     [Alias('InstanceId')][string]$VmInstanceId = ""
@@ -110,7 +111,7 @@ $volumes = @(Safe-Get { Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' 
 
 $adapters = @(Safe-Get { Get-NetAdapter -ErrorAction Stop }) |
     Where-Object { $null -ne $_ } | ForEach-Object {
-        [ordered]@{ name = $_.Name; description = $_.InterfaceDescription; status = [string]$_.Status; speed = [string]$_.LinkSpeed }
+        [ordered]@{ name = $_.Name; description = $_.InterfaceDescription; status = [string]$_.Status; speed = [string]$_.LinkSpeed; mac_address = [string]$_.MacAddress }
     }
 $addresses = @(Safe-Get { Get-NetIPAddress -ErrorAction Stop }) |
     Where-Object { $null -ne $_ -and $_.AddressState -eq 'Preferred' } | ForEach-Object {
@@ -325,13 +326,14 @@ if ($NoDocker) {
     }
 }
 
+$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 $inventory = [ordered]@{
     schema_version = '1.3'
     generator = 'homelab-inventory/windows'
     captured_at_utc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
     platform = 'windows'
     hostname = $env:COMPUTERNAME
-    privileges = 'current_user'
+    privileges = if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { 'administrator' } else { 'current_user' }
     deployment = [ordered]@{ parent_host = $ParentHost; instance_id = $VmInstanceId }
     metadata = [ordered]@{
         windows_name = if ($os) { $os.Caption } else { $null }
@@ -357,11 +359,17 @@ $inventory = [ordered]@{
         pnp_devices = $pnpDevices
     }
     storage = [ordered]@{ physical_disks = $physicalDisks; volumes = $volumes }
-    network = [ordered]@{ adapters = $adapters; addresses = $addresses; default_routes = $gateways; dns = $dns }
+    network = [ordered]@{ adapters = @($adapters | Where-Object { $null -ne $_ }); addresses = $addresses; default_routes = $gateways; dns = $dns }
     software = [ordered]@{ installed_programs_status = $(if ($IncludePrograms) { 'collected' } else { 'not_collected' }); installed_programs = $programs }
     services = [ordered]@{ running = $services; listening_tcp = $listening }
     platform_details = [ordered]@{ hyper_v_vms = $hyperV }
     docker = $docker
+}
+
+Write-Yaml $inventory
+if ($OutputToStdout) {
+    Write-Output ($script:YamlLines -join "`n")
+    return
 }
 
 if (-not (Test-Path -LiteralPath $OutputDirectory)) {
@@ -370,6 +378,5 @@ if (-not (Test-Path -LiteralPath $OutputDirectory)) {
 $stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
 $safeHost = $env:COMPUTERNAME -replace '[^a-zA-Z0-9_.-]', '_'
 $file = Join-Path $OutputDirectory "$safeHost-windows-$stamp.yaml"
-Write-Yaml $inventory
 [System.IO.File]::WriteAllLines($file, $script:YamlLines, (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "Saved: $file"
