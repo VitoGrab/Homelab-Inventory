@@ -26,11 +26,19 @@ them to the controller. Custom and Group Policy rules are not modified.
 param(
     [string]$ControllerAddress,
     [string]$DnsName = $env:COMPUTERNAME,
-    [string]$OutputDirectory = $PSScriptRoot,
+    [string]$OutputDirectory,
     [switch]$DisableHttp
 )
 
 $ErrorActionPreference = 'Stop'
+$script:Stage = 'initialization'
+trap {
+    Write-Host "FAILED at stage: $script:Stage" -ForegroundColor Red
+    Write-Host $_.Exception.Message -ForegroundColor Red
+    Write-Host $_.InvocationInfo.PositionMessage
+    Write-Host $_.ScriptStackTrace
+    break
+}
 if ($PSVersionTable.PSEdition -ne 'Desktop') {
     throw 'Run this script in Windows PowerShell 5.1 (powershell.exe), not pwsh.'
 }
@@ -55,6 +63,32 @@ if ([System.Uri]::CheckHostName($DnsName) -ne [System.UriHostNameType]::Dns) {
     throw 'DnsName must be the DNS hostname used by the controller, not an IP address.'
 }
 
+# Resolve the output directory inside the script body, rather than evaluating
+# PSScriptRoot as a parameter default. Use the current filesystem directory
+# if the script path is unavailable. Fail before making WinRM changes.
+$script:Stage = 'resolve public certificate output path'
+if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
+    if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
+        $OutputDirectory = $PSScriptRoot
+    } elseif (-not [string]::IsNullOrWhiteSpace($PSCommandPath)) {
+        $OutputDirectory = [System.IO.Path]::GetDirectoryName($PSCommandPath)
+    } else {
+        $OutputDirectory = (Get-Location -PSProvider FileSystem).ProviderPath
+    }
+}
+if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
+    throw 'Unable to resolve the output directory; specify -OutputDirectory explicitly.'
+}
+$resolvedDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
+if ([string]::IsNullOrWhiteSpace($resolvedDirectory)) {
+    throw 'Unable to resolve the output directory; specify -OutputDirectory explicitly.'
+}
+$directory = [System.IO.Directory]::CreateDirectory($resolvedDirectory)
+$pemPath = Join-Path -Path $directory.FullName -ChildPath "$env:COMPUTERNAME-winrm.pem"
+Write-Host 'Homelab WinRM setup (revision 2)'
+Write-Host "Public certificate output: $pemPath"
+
+$script:Stage = 'validate network and firewall'
 # Fail before modifying remoting if no trusted network or the active trusted
 # firewall profile is disabled. Never silently change network categories.
 $profiles = @(Get-NetConnectionProfile | Where-Object {
@@ -128,6 +162,7 @@ function Get-ListenerSettings {
 Write-Host "Preparing WinRM for $DnsName, controller $ControllerAddress..."
 # Required even when the WinRM service is stopped or endpoints are absent.
 # Scope any standard HTTP rules even if remoting setup fails partway through.
+$script:Stage = 'enable remoting and restrict HTTP firewall rules'
 try {
     Enable-PSRemoting -Force
 } finally {
@@ -137,6 +172,7 @@ if ((Get-Service -Name WinRM).Status -ne 'Running') {
     throw 'WinRM service is not running after Enable-PSRemoting.'
 }
 
+$script:Stage = 'inspect existing HTTPS listeners and select certificate'
 $listeners = @(Get-HttpsListeners)
 if ($listeners.Count -gt 1) {
     throw 'Multiple HTTPS listeners exist. Review them manually; no listener was replaced.'
@@ -175,6 +211,8 @@ if ($listeners.Count -eq 1) {
     }
     # Use the WSMan provider instead of New-WSManInstance, which can fail
     # with a NullReferenceException on some Windows installations.
+    $script:Stage = 'create HTTPS listener'
+    Write-Host 'Creating HTTPS listener...'
     $listenerParams = @{
         Path                  = 'WSMan:\localhost\Listener'
         Address               = '*'
@@ -182,12 +220,17 @@ if ($listeners.Count -eq 1) {
         Port                  = 5986
         Enabled               = $true
         CertificateThumbprint = $cert.Thumbprint
+        Force                 = $true
     }
+    # No existing HTTPS listener was found; do not prompt for creation.
     New-Item @listenerParams | Out-Null
+    Write-Host 'HTTPS listener created.'
 }
 
 # Upsert only the rule owned by this script. Restrict it to a single controller
 # address on trusted profiles; never open a public or all-address firewall rule.
+$script:Stage = 'configure HTTPS firewall rule'
+Write-Host 'Configuring HTTPS firewall rule...'
 $ruleName = 'HomelabInventory-WinRM-HTTPS'
 $ruleParams = @{
     PolicyStore   = 'PersistentStore'
@@ -208,6 +251,8 @@ if (Get-NetFirewallRule -PolicyStore PersistentStore -Name $ruleName -ErrorActio
 
 # Verify the listener binding and that a local TCP socket is listening; remote
 # TLS authentication and firewall reachability must still be tested externally.
+$script:Stage = 'verify HTTPS listener and local TCP socket'
+Write-Host 'Verifying HTTPS listener and TCP port 5986...'
 $listeners = @(Get-HttpsListeners)
 if ($listeners.Count -ne 1) { throw 'Expected exactly one HTTPS listener.' }
 $settings = Get-ListenerSettings $listeners[0]
@@ -225,8 +270,8 @@ if (-not $socket) {
 }
 
 # Export the public certificate only, as PEM ready to use on the Linux controller.
-$null = New-Item -Path $OutputDirectory -ItemType Directory -Force
-$pemPath = Join-Path (Resolve-Path -LiteralPath $OutputDirectory).Path "$env:COMPUTERNAME-winrm.pem"
+$script:Stage = 'export public certificate'
+Write-Host 'Exporting public certificate...'
 $base64 = [Convert]::ToBase64String($cert.RawData, [Base64FormattingOptions]::InsertLineBreaks)
 $pem = "-----BEGIN CERTIFICATE-----`r`n$base64`r`n-----END CERTIFICATE-----`r`n"
 [System.IO.File]::WriteAllText($pemPath, $pem, [System.Text.Encoding]::ASCII)

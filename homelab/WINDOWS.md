@@ -100,6 +100,17 @@ procedure still require Windows pilot validation.
 
 ### Manual diagnostics
 
+The script prints the selected output path before changing WinRM and logs
+its current phase. If an earlier run stopped after creating the listener
+with an empty Path error, rerun with an explicit output directory:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup-winrm.ps1 -OutputDirectory .
+```
+
+A successful prior listener/certificate is reused. Do not remove it merely
+because export failed. Errors include the failing stage and script location.
+
 If setup fails, inspect the service and listeners in elevated Windows
 PowerShell:
 
