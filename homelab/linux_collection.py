@@ -132,6 +132,38 @@ def report_path(root, target, report):
     return path
 
 
+def verify_power_report_owner(old, target, report, macs):
+    """Allow a proven legacy numeric VMID to migrate to a scoped identity.
+
+    The caller has already checked hostname/platform, report path ownership,
+    and live placement before publication. A numeric VMID alone is never
+    globally unique: require the same recorded node and VMID, and the
+    authenticated guest's intersection with its configured live MACs.
+    """
+    deployment = old.get("deployment") if isinstance(old, dict) else None
+    incoming = report.get("deployment")
+    scoped = target.get("instance_id")
+    parent = target.get("parent_host")
+    if (not isinstance(deployment, dict) or not isinstance(incoming, dict)
+            or not isinstance(scoped, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*:[1-9][0-9]*", scoped)
+            or target.get("key") != "guest:" + scoped
+            or incoming.get("instance_id") != scoped
+            or not parent or incoming.get("parent_host") != parent):
+        raise ValueError("Existing report belongs to another or unscoped guest")
+    old_id = deployment.get("instance_id")
+    if old_id == scoped:
+        # A scoped identity survives legitimate migration between nodes.
+        return
+    if (type(old_id) not in (str, int) or str(old_id) != scoped.split(":", 1)[1]
+            or deployment.get("parent_host") != parent
+            or not report.get("generator") or old.get("generator") != report["generator"]
+            or not set(macs).intersection(target.get("expected_macs") or ())):
+        raise ValueError("Existing report belongs to another or unscoped guest")
+    # The next successful atomic publication writes the fully scoped ID;
+    # neither the old report nor the registry is changed by this check.
+
+
 def atomic_report(path, raw):
     # Normalize only verified inventory at the publication boundary. A failure
     # must leave the previous report untouched.

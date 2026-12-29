@@ -746,8 +746,8 @@ def collect_linux_target(target, secrets, root, state_dir, registry, link_tailsc
             old = yaml.safe_load(path.read_text(encoding="utf-8"))
             if not isinstance(old, dict) or old.get("hostname") != report["hostname"] or old.get("platform") != report["platform"]:
                 raise ValueError("Existing report identity mismatch")
-            if before_publish is not None and old.get("deployment", {}).get("instance_id") != target.get("instance_id"):
-                raise ValueError("Existing report belongs to another or unscoped guest")
+            if before_publish is not None:
+                linux_collection.verify_power_report_owner(old, target, report, macs)
         linux_collection.atomic_report(path, raw)
         ts_identities, ts_issues = tailscale_registry.resolve_host_identities(
             registry, ts_direct, ts_tunnels)
@@ -876,8 +876,7 @@ def collect_windows_target(target, secrets, root, state_dir, before_publish=None
         windows_collection.verify_existing_report(path, report)
         if before_publish is not None and path.exists():
             old = yaml.safe_load(path.read_text(encoding="utf-8"))
-            if old["deployment"].get("instance_id") != target.get("instance_id"):
-                raise ValueError("Existing report belongs to another or unscoped guest")
+            linux_collection.verify_power_report_owner(old, target, report, macs)
         linux_collection.atomic_report(path, raw)
         linux_collection.correlate_host(registry, target, macs)
         if key in registry["devices"]:

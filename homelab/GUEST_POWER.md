@@ -185,6 +185,14 @@ identity uses the host boot ID, PID and process start time. Physical devices
 are not detached and guest settings are not edited. A candidate's current
 MAC configuration is required before the verified SSH/WinRM/HAOS collector
 runs. Guest power and identity are checked again before publication.
+Legacy reports with a numeric VMID can be replaced by a scoped report only
+when the recorded parent node, numeric VMID, hostname/platform and collector
+match the verified current target, and authenticated guest MACs intersect the
+live guest configuration. A scoped ID from another scope, missing identity,
+or ambiguous legacy placement still blocks replacement. Existing registry
+and archive report-path ownership checks remain in force. Already scoped
+reports retain their identity across guest migration. The old report stays
+untouched until the normal verified atomic publication succeeds.
 
 A durable mode-0600 JSON write-ahead journal is stored in the gitignored
 `homelab/state/guest-power-journal.json`, with completed prior runs under
