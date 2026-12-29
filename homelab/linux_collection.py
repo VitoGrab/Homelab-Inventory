@@ -124,12 +124,68 @@ def report_path(root, target, report):
     if target.get("external"):
         folder /= "external"
     filename = target.get("report_file") or f"{report['hostname']}-{report['platform']}.yaml"
+    return select_report_path(root, folder, filename)
+
+
+def select_report_path(root, folder, filename):
+    """Reuse the spelling of an existing case-insensitive basename.
+
+    Never choose between duplicate variants, follow a report symlink, or
+    change the spelling of unrelated reports.
+    """
     if not isinstance(filename, str) or not SAFE.fullmatch(filename) or not filename.endswith(".yaml"):
         raise ValueError("report_file must be a YAML basename")
     path = folder / filename
     if not path.resolve().is_relative_to(root.resolve()):
         raise ValueError("Report path escapes out_dir")
+    if folder.is_dir():
+        matches = [p for p in folder.iterdir() if p.name.casefold() == filename.casefold()]
+        if len(matches) > 1:
+            raise ValueError("Case-insensitive report filename collision; reconcile duplicate reports")
+        if matches:
+            path = matches[0]
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("Existing report path is not a regular file")
     return path
+
+
+def same_report_path(first, second):
+    if not first:
+        return False
+    a, b = Path(first), Path(second)
+    return a.parent.resolve() == b.parent.resolve() and a.name.casefold() == b.name.casefold()
+
+
+def verify_power_report_owner(old, target, report, macs):
+    """Allow a proven legacy numeric VMID to migrate to a scoped identity.
+
+    The caller has already checked hostname/platform, report path ownership,
+    and live placement before publication. A numeric VMID alone is never
+    globally unique: require the same recorded node and VMID, and the
+    authenticated guest's intersection with its configured live MACs.
+    """
+    deployment = old.get("deployment") if isinstance(old, dict) else None
+    incoming = report.get("deployment")
+    scoped = target.get("instance_id")
+    parent = target.get("parent_host")
+    if (not isinstance(deployment, dict) or not isinstance(incoming, dict)
+            or not isinstance(scoped, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*:[1-9][0-9]*", scoped)
+            or target.get("key") != "guest:" + scoped
+            or incoming.get("instance_id") != scoped
+            or not parent or incoming.get("parent_host") != parent):
+        raise ValueError("Existing report belongs to another or unscoped guest")
+    old_id = deployment.get("instance_id")
+    if old_id == scoped:
+        # A scoped identity survives legitimate migration between nodes.
+        return
+    if (type(old_id) not in (str, int) or str(old_id) != scoped.split(":", 1)[1]
+            or deployment.get("parent_host") != parent
+            or not report.get("generator") or old.get("generator") != report["generator"]
+            or not set(macs).intersection(target.get("expected_macs") or ())):
+        raise ValueError("Existing report belongs to another or unscoped guest")
+    # The next successful atomic publication writes the fully scoped ID;
+    # neither the old report nor the registry is changed by this check.
 
 
 def atomic_report(path, raw):
@@ -150,6 +206,9 @@ def atomic_report(path, raw):
 
 
 def collect(target, secrets, script, open_ssh, run, on_verified=None):
+    include_qemu_args = target.get("include_qemu_args", False)
+    if type(include_qemu_args) is not bool:
+        raise ValueError("include_qemu_args must be boolean")
     client = open_ssh(target, secrets)
     timeout = float(target.get("command_timeout", 30))
     report_timeout = float(target.get("collection_timeout", max(180, timeout)))
@@ -196,6 +255,8 @@ def collect(target, secrets, script, open_ssh, run, on_verified=None):
             args.append("--full-packages")
         if target.get("no_docker"):
             args.append("--no-docker")
+        if include_qemu_args:
+            args.append("--include-qemu-args")
         # No shell interpolation of configuration values; only one generated YAML.
         command = "set -eu; d=" + shlex.quote(remote) + "; trap 'rm -f -- \"$d\"/*.yaml' EXIT; " + shlex.join(args) + " >&2; set -- \"$d\"/*.yaml; [ \"$#\" -eq 1 ] && [ -f \"$1\" ]; cat -- \"$1\""
         rc, raw = run(client, prefix + "bash -c " + shlex.quote(command), report_timeout, password, max_output=MAX_REPORT)

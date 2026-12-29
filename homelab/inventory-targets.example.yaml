@@ -20,6 +20,9 @@ targets:
     role: hypervisor
     platform: proxmox
     scope: lab-pve
+    # include_qemu_args: true  # raw qm config args; private reports only, may contain secrets
+    # shutdown:
+    #   enabled: true  # explicit manual shutdown; requires stopped guests and safe quorum
     # collect_config: false  # optional opt-out from collect-config
     # config_collection_timeout: 240
 
@@ -62,6 +65,17 @@ targets:
       scheme: https
       account: local
       # ca_cert: winrm-ca.pem
+    # shutdown:
+    #   enabled: true  # explicit manual WinRM shutdown
+    #   timeout: 180  # optional post-shutdown network wait
+    # Optional physical wake pilot (only configure verified values):
+    # wake:
+    #   method: wol
+    #   mac: "12:34:56:78:9A:BC"
+    #   broadcast: 192.0.2.255
+    #   relay: local  # or another enabled SSH host on the target LAN
+    #   interface: vmbr0  # optional, required if broadcast attachment is ambiguous
+    #   timeout: 300  # optional per-target override of host_wake.timeout
 
 # Guest keys are <hypervisor scope>:<VMID> for Proxmox.
 # Use managed only for guests explicitly approved for internal collection.
@@ -71,12 +85,21 @@ guests:
     address: 192.0.2.50
     policy: managed
     enabled: false
+    # Infrastructure dependencies can be explicitly protected independently.
+    power:
+      allow_start: false
+      allow_interrupt: false
 
   lab-pve:101:
     name: apps01
     address: 192.0.2.51
     policy: managed
     enabled: false
+    # Optional Stage 7b overrides (example only).
+    # power:
+    #   max_age_days: 14
+    #   requires_running: [lab-pve:100]
+    #   depends_on: []  # May temporarily boot explicitly managed dependencies.
 
   lab-pve:102:
     name: win11vm
@@ -92,6 +115,29 @@ guests:
   lab-pve:200:
     name: test-vm
     policy: host-only
+
+# Manual physical-host Wake-on-LAN pilot; no scheduled or automatic wakes.
+host_wake:
+  enabled: false
+  timeout: 300
+
+# Separate explicit manual shutdown action (see HOST_SHUTDOWN.md).
+host_shutdown:
+  enabled: false
+
+# Stage 7b is disabled by default; preview is read-only, apply requires opt-in.
+guest_power:
+  enabled: false
+  max_age_days: 30
+  boot_timeout: 300
+  shutdown_timeout: 120
+  collection_timeout: 300
+  probe_timeout: 300
+  # Include every relevant owner, including unselected/host-only guests.
+  # Use reviewed_resources: true per guest only after resolving ambiguous
+  # passthrough/shared-device allocation manually.
+  exclusive_groups: {}
+  #   shared_gpu: [lab-pve:101, lab-pve:102, lab-pve:200]
 
 network:
   subnets:

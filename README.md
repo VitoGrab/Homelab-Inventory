@@ -97,10 +97,13 @@ updated submodule pointer in the parent repository.
 - `homelab/homelab-inventory-linux.sh`: Bash collector for Unraid, TrueNAS SCALE, Proxmox VE, and Debian, including guest systems.
 - `homelab/homelab-inventory-windows.ps1`: PowerShell collector for Windows desktops, servers, and Hyper-V hosts/guests.
 - [Remote Windows collection](homelab/WINDOWS.md) over WinRM (Stage 7 completed; LAN and Tailnet validated).
+- [Physical host wake pilot](homelab/HOST_WAKE.md) — explicit LAN-local Wake-on-LAN through a local or verified SSH relay, with optional bounded network/service readiness.
+- [Manual graceful shutdown](homelab/HOST_SHUTDOWN.md) — opt-in SSH/WinRM and Proxmox guest shutdown; bounded physical network verification and explicit Windows-only force option.
+- [Controlled guest refresh](homelab/GUEST_POWER.md) (Stage 7b; opt-in Proxmox QEMU/LXC power workflow, accepted for manual use on tested nodes).
 - [Deterministic report normalization](homelab/AUTOMATION.md#report-normalization) for controller-published YAML and Tailscale JSON reports.
 - `homelab/HOST_NOTES_TEMPLATE.md`: Manual context for each host: ownership, role, dependencies, backups, limitations, and decisions.
 
-No additional packages are installed, no services are restarted, and no infrastructure settings are changed. Only the requested output file is written.
+Ordinary collectors install no additional packages, restart no services and change no infrastructure settings. The separately opted-in guest refresh and physical wake/shutdown commands have explicit power-management behavior.
 
 ## Where to run the collectors
 
@@ -186,11 +189,36 @@ for scope, data minimization, recursive script roots and optional exact source a
 
 | Platform | Host-side discovery |
 |---|---|
-| Proxmox VE | `qm list`, `qm status`, **allowlisted** fields from `qm config`; `pct list`, `pct status`, **allowlisted** fields from `pct config`; cluster PCI/USB resource mappings |
+| Proxmox VE | `qm list`, `qm status`, **allowlisted** fields from `qm config`; `pct list`, `pct status`, **allowlisted** fields from `pct config`; cluster PCI/USB resource mappings and replicated guest configurations |
 | Unraid | Libvirt VM resources from `virsh dominfo`, disks from `domblklist`, networks from `domiflist`; native LXC status + **allowlisted** entries in each LXC `config` file (including ich777's plugin, provided the container path is discoverable) |
 | TrueNAS SCALE | Read-only filtered `midclt` queries: `vm.query` and, where supported, `virt.instance.query`; both adapt to API availability. Native LXC status/config where LXC CLI is available |
 | Debian | Libvirt VM details where `virsh` is installed and accessible; otherwise treated as a host or guest OS |
 | Windows | Hyper-V VM CPU, dynamic memory parameters, autostart, virtual hard disk paths, and attached virtual switches |
+
+Proxmox extra QEMU arguments (`args:`) can include custom emulated devices,
+CPU overrides, firmware and physical passthrough. To retain the configured text
+in private host reports, set `include_qemu_args: true` on each Proxmox target
+(or pass `--include-qemu-args` to the standalone Linux collector). This is
+disabled by default because arbitrary QEMU arguments may embed secrets. The
+collector reads `qm config` for both running and stopped VMs; it does not
+execute or tokenize these arguments. The VM's `settings` list contains an
+`args` entry when configured and opted in. The virtualization section records
+`qemu_args_collection` as enabled or disabled, and each QEMU VM records
+`config_status`; a failed read is not evidence that no extra arguments exist.
+The same opt-in applies to replicated configurations.
+
+Each Proxmox report also includes `virtualization.cluster_guest_configs`:
+a read-only view of the allowlisted top-level settings stored in
+`/etc/pve/nodes/<node>/qemu-server/*.conf` and `/etc/pve/nodes/<node>/lxc/*.conf`
+on the reporting node. Proxmox pmxcfs replicates these files, so they can be
+available even for a powered-off node. Pending changes and snapshot sections
+are excluded; raw configuration files and non-allowlisted fields are not
+exported. Node directories are observed configuration owners, not proof of
+current cluster membership or online state. Duplicate VMIDs or incomplete
+reads are explicitly marked; unavailable lists are not reported as empty.
+The stored view may be stale, particularly without quorum. Existing local
+VM/LXC runtime observations remain separate. The cluster view never authorizes
+power actions or replaces live placement, resource and quorum checks.
 
 TrueNAS virtualization internals and APIs have changed between releases; queries may be unavailable or return empty lists. Virtualization discovery is best-effort. The Unraid LXC plugin can use a custom image directory. If its containers are missing, rerun with `--lxc-path /mnt/cache/lxc` (substitute the actual directory configured in the plugin).
 
@@ -262,7 +290,7 @@ Some Linux command output is embedded as YAML literal blocks for compatibility w
 ## Privacy and reliability
 
 - Output files may expose private IP addresses, hostnames, mount paths, virtual disk paths, hardware inventory, and internal services. **Review reports before committing even to a private repository.**
-- Fields potentially containing passwords/keys, such as cloud-init passwords or full VM XML, are not exported. Config collection uses explicit allowlists; they are conservative but not a formal secret-scanning guarantee.
+- Cloud-init passwords and full VM XML are not exported. Config collection uses explicit allowlists; they are conservative but not a formal secret-scanning guarantee. Opted-in raw QEMU arguments are not redacted: review them for credentials and other sensitive values before committing private reports.
 - Linux reports are written with mode `0600`; Windows inherits destination directory ACLs.
 - The script needs enough permissions to query the hypervisor and Docker engine. Limited privileges produce partial results.
 - Run after major topology changes rather than on every package update. Store stable architectural decisions in Markdown and use YAML reports as evidence/snapshots.

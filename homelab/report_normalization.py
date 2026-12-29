@@ -49,6 +49,9 @@ LINUX_RECORDS = {
     "platform_details/unraid_array/disks": ("slot", "device"),
     "virtualization/virtual_machines": ("id", "name"),
     "virtualization/system_containers": ("id", "name"),
+    "virtualization/cluster_guest_configs/nodes": ("node",),
+    "virtualization/cluster_guest_configs/nodes/*/virtual_machines": ("id",),
+    "virtualization/cluster_guest_configs/nodes/*/system_containers": ("id",),
     "virtualization/resource_mappings/pci/mappings": ("id",),
     "virtualization/resource_mappings/usb/mappings": ("id",),
     "lxc/containers": ("name",),
@@ -68,6 +71,8 @@ LINUX_RECORDS = {
 UNIQUE_SETTINGS = {
     "virtualization/virtual_machines/*/settings",
     "virtualization/system_containers/*/settings",
+    "virtualization/cluster_guest_configs/nodes/*/virtual_machines/*/settings",
+    "virtualization/cluster_guest_configs/nodes/*/system_containers/*/settings",
     "lxc/containers/*/settings",
 }
 HOST_CONFIG_RECORDS = {
@@ -83,6 +88,7 @@ SCHEMAS = {
     "homelab-inventory/windows": (WINDOWS_RECORDS, set()),
     "homelab-inventory/linux": (LINUX_RECORDS, {
         "lxc/containers/*/ips",
+        "virtualization/cluster_guest_configs/duplicate_vmids",
         # Resource mappings can encode alternatives for the same node;
         # retain their existing priority order.
     }),

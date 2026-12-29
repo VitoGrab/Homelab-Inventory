@@ -27,6 +27,12 @@ import haos_collection
 import tailscale_collection
 import tailscale_registry
 import sqlite3
+import guest_power
+import host_wake
+import host_wait
+import host_shutdown
+import proxmox_power
+import math
 import subprocess
 
 BASE = Path(__file__).resolve().parent
@@ -701,6 +707,68 @@ def registry_command(args):
         return 0
 
 
+def collect_linux_target(target, secrets, root, state_dir, registry, link_tailscale=True, before_publish=None):
+    """Reuse the verified Linux/HAOS collection and atomic publication path."""
+    key = target["key"]
+    collector = target.get("collector", "linux")
+    ts_direct, ts_tunnels = [], {}
+    def probe_tailscale(client, run, timeout):
+        nonlocal ts_direct, ts_tunnels
+        password = None
+        if target.get("tailscale_container") is not None and target.get("escalation") == "sudo":
+            prefix = target["credentials"]
+            password = secrets.get(prefix + "_SUDO_PASSWORD") or secrets.get(prefix + "_PASSWORD")
+        ts_direct, ts_tunnels, issues = tailscale_registry.probe_host(
+            client, run, timeout, registry, target, sudo_password=password)
+        for source, issue in issues:
+            print(f"{key}: Tailscale {source} SKIPPED — {issue}")
+    if collector == "haos":
+        raw, report, macs = haos_collection.collect(target, secrets, open_discovery_ssh, run_command)
+    elif collector == "linux":
+        raw, report, macs = linux_collection.collect(
+            target, secrets, BASE / "homelab-inventory-linux.sh", open_discovery_ssh, run_command,
+            on_verified=probe_tailscale if link_tailscale else None)
+    else:
+        raise ValueError("Unsupported collector: " + str(collector))
+    path = linux_collection.report_path(root, target, report)
+    if before_publish is not None:
+        before_publish()
+    with (state_dir / "registry.lock").open("a") as registry_lock:
+        fcntl.flock(registry_lock, fcntl.LOCK_EX)
+        _, registry, archive = state_store.load(state_dir)
+        if key in archive["devices"] or registry["devices"].get(key, {}).get("lifecycle") in ("retired", "merged", "replaced"):
+            raise ValueError("Device retired during collection")
+        for doc in (registry, archive):
+            for other, device in doc["devices"].items():
+                if other != key and linux_collection.same_report_path(device.get("report_path"), path):
+                    raise ValueError("Report path belongs to another device")
+        if path.exists():
+            old = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if (not isinstance(old, dict) or not isinstance(old.get("hostname"), str)
+                    or old["hostname"].casefold() != report["hostname"].casefold()
+                    or old.get("platform") != report["platform"]):
+                raise ValueError("Existing report identity mismatch")
+            if before_publish is not None:
+                linux_collection.verify_power_report_owner(old, target, report, macs)
+        linux_collection.atomic_report(path, raw)
+        ts_identities, ts_issues = tailscale_registry.resolve_host_identities(
+            registry, ts_direct, ts_tunnels)
+        for interface, issue in ts_issues:
+            print(f"{key}: Tailscale {interface} SKIPPED — {issue}")
+        for identity in ts_identities:
+            ts_status, ts_detail = tailscale_registry.bind_verified(
+                registry, archive, identity, target, macs)
+            namespace = f"{identity['suffix']}/{identity['id']}"
+            print(f"{key}: Tailscale {ts_status} — {ts_detail} [{namespace}]")
+        linux_collection.correlate_host(registry, target, macs)
+        if key in registry["devices"]:
+            registry["devices"][key]["report_path"] = str(path)
+            registry["devices"][key]["report_last_success"] = utc_now()
+        state_store.save_registry(state_dir, registry, archive)
+    print(f"{key}: OK — {path}")
+    return registry
+
+
 def collect_linux(args, targets, secrets):
     config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     root = linux_collection.output_root(config, args.config)
@@ -764,56 +832,7 @@ def collect_linux(args, targets, secrets):
                 print(f"{key}: SKIPPED — retired or archived")
                 continue
             try:
-                collector = target.get("collector", "linux")
-                ts_direct, ts_tunnels = [], {}
-                def probe_tailscale(client, run, timeout):
-                    nonlocal ts_direct, ts_tunnels
-                    password = None
-                    if target.get("tailscale_container") is not None and target.get("escalation") == "sudo":
-                        prefix = target["credentials"]
-                        password = secrets.get(prefix + "_SUDO_PASSWORD") or secrets.get(prefix + "_PASSWORD")
-                    ts_direct, ts_tunnels, issues = tailscale_registry.probe_host(
-                        client, run, timeout, registry, target, sudo_password=password)
-                    for source, issue in issues:
-                        print(f"{key}: Tailscale {source} SKIPPED — {issue}")
-                if collector == "haos":
-                    raw, report, macs = haos_collection.collect(target, secrets, open_discovery_ssh, run_command)
-                elif collector == "linux":
-                    raw, report, macs = linux_collection.collect(
-                        target, secrets, BASE / "homelab-inventory-linux.sh", open_discovery_ssh, run_command,
-                        on_verified=probe_tailscale if args.tailscale else None)
-                else:
-                    raise ValueError("Unsupported collector: " + str(collector))
-                path = linux_collection.report_path(root, target, report)
-                with (state_dir / "registry.lock").open("a") as registry_lock:
-                    fcntl.flock(registry_lock, fcntl.LOCK_EX)
-                    _, registry, archive = state_store.load(state_dir)
-                    if key in archive["devices"] or registry["devices"].get(key, {}).get("lifecycle") == "retired":
-                        raise ValueError("Device retired during collection")
-                    for doc in (registry, archive):
-                        for other, device in doc["devices"].items():
-                            if other != key and device.get("report_path") == str(path):
-                                raise ValueError("Report path belongs to another device")
-                    if path.exists():
-                        old = yaml.safe_load(path.read_text(encoding="utf-8"))
-                        if not isinstance(old, dict) or old.get("hostname") != report["hostname"] or old.get("platform") != report["platform"]:
-                            raise ValueError("Existing report identity mismatch")
-                    linux_collection.atomic_report(path, raw)
-                    ts_identities, ts_issues = tailscale_registry.resolve_host_identities(
-                        registry, ts_direct, ts_tunnels)
-                    for interface, issue in ts_issues:
-                        print(f"{key}: Tailscale {interface} SKIPPED — {issue}")
-                    for identity in ts_identities:
-                        ts_status, ts_detail = tailscale_registry.bind_verified(
-                            registry, archive, identity, target, macs)
-                        namespace = f"{identity['suffix']}/{identity['id']}"
-                        print(f"{key}: Tailscale {ts_status} — {ts_detail} [{namespace}]")
-                    linux_collection.correlate_host(registry, target, macs)
-                    if key in registry["devices"]:
-                        registry["devices"][key]["report_path"] = str(path)
-                        registry["devices"][key]["report_last_success"] = utc_now()
-                    state_store.save_registry(state_dir, registry, archive)
-                print(f"{key}: OK — {path}")
+                registry = collect_linux_target(target, secrets, root, state_dir, registry, args.tailscale)
                 completed += 1
             except (OSError, ValueError, KeyError, TypeError, paramiko.SSHException, yaml.YAMLError, sqlite3.Error) as exc:
                 if isinstance(exc, paramiko.BadHostKeyException):
@@ -837,6 +856,37 @@ def collect_linux(args, targets, secrets):
         print(f"Linux collection: {completed}/{len(plans)} reports updated")
         return int(failed)
 
+
+
+def collect_windows_target(target, secrets, root, state_dir, before_publish=None):
+    """Reuse authenticated WinRM identity and report publication."""
+    key = target["key"]
+    raw, report, macs = windows_collection.collect(
+        target, secrets, BASE / "homelab-inventory-windows.ps1")
+    path = windows_collection.report_path(root, target, report)
+    if before_publish is not None:
+        before_publish()
+    with (state_dir / "registry.lock").open("a") as registry_lock:
+        fcntl.flock(registry_lock, fcntl.LOCK_EX)
+        _, registry, archive = state_store.load(state_dir)
+        if key in archive["devices"] or registry["devices"].get(key, {}).get("lifecycle") in ("retired", "merged", "replaced"):
+            raise ValueError("Device retired during collection")
+        for doc in (registry, archive):
+            for other, device in doc["devices"].items():
+                if other != key and linux_collection.same_report_path(device.get("report_path"), path):
+                    raise ValueError("Report path belongs to another device")
+        windows_collection.verify_existing_report(path, report)
+        if before_publish is not None and path.exists():
+            old = yaml.safe_load(path.read_text(encoding="utf-8"))
+            linux_collection.verify_power_report_owner(old, target, report, macs)
+        linux_collection.atomic_report(path, raw)
+        linux_collection.correlate_host(registry, target, macs)
+        if key in registry["devices"]:
+            registry["devices"][key]["report_path"] = str(path)
+            registry["devices"][key]["report_last_success"] = utc_now()
+        state_store.save_registry(state_dir, registry, archive)
+    print(f"{key}: OK — {path}")
+    return registry, archive
 
 
 def collect_windows(args, targets, secrets, check_only=False):
@@ -869,26 +919,7 @@ def collect_windows(args, targets, secrets, check_only=False):
                     hostname, _ = windows_collection.probe(target, secrets)
                     print(f"{key}: OK — hostname={hostname!r}, administrator=True")
                 else:
-                    raw, report, macs = windows_collection.collect(
-                        target, secrets, BASE / "homelab-inventory-windows.ps1")
-                    path = windows_collection.report_path(root, target, report)
-                    with (state_dir / "registry.lock").open("a") as registry_lock:
-                        fcntl.flock(registry_lock, fcntl.LOCK_EX)
-                        _, registry, archive = state_store.load(state_dir)
-                        if key in archive["devices"] or registry["devices"].get(key, {}).get("lifecycle") in ("retired", "merged", "replaced"):
-                            raise ValueError("Device retired during collection")
-                        for doc in (registry, archive):
-                            for other, device in doc["devices"].items():
-                                if other != key and device.get("report_path") == str(path):
-                                    raise ValueError("Report path belongs to another device")
-                        windows_collection.verify_existing_report(path, report)
-                        linux_collection.atomic_report(path, raw)
-                        linux_collection.correlate_host(registry, target, macs)
-                        if key in registry["devices"]:
-                            registry["devices"][key]["report_path"] = str(path)
-                            registry["devices"][key]["report_last_success"] = utc_now()
-                        state_store.save_registry(state_dir, registry, archive)
-                    print(f"{key}: OK — {path}")
+                    registry, archive = collect_windows_target(target, secrets, root, state_dir)
                 completed += 1
             except windows_collection.WindowsError as exc:
                 print(f"{key}: {exc.status} — {exc}; retaining last report")
@@ -899,6 +930,540 @@ def collect_windows(args, targets, secrets, check_only=False):
                 failed = True
         print(f"Windows {'check' if check_only else 'collection'}: {completed}/{len(plans)} successful")
         return int(failed or not completed)
+
+
+def power_guest_target(key, guest, config, targets, registry, config_path, settings, secrets):
+    """Build the same plan as read-only collection from live scoped evidence."""
+    observed = {**guest, "status": "running", "macs": guest["macs"], "last_seen": utc_now()}
+    hv = {"guests": {key: observed}}
+    plans = []
+    for transport in ("ssh", "winrm"):
+        plans.extend(p for p in linux_collection.plans(config, targets, hv, registry,
+                                                       transport=transport)
+                     if p["key"] == "guest:" + key)
+    if len(plans) != 1:
+        raise ValueError(f"{key}: no unique eligible SSH/WinRM collection plan or MAC configuration")
+    target = plans[0]
+    target["parent_host_source"] = "refreshed_discovery"
+    if target["transport"] == "winrm":
+        override = config["guests"][key]
+        nested = next((t for t in targets.values() if t.get("parent_guest") == key), None)
+        target["credentials"] = override.get("credentials", (nested or {}).get("credentials", "WINDOWS"))
+        port = override.get("port", (nested or {}).get("port") if nested else None)
+        target = windows_collection.normalized_target(target, config_path, port)
+        windows_collection.connection_options(target, secrets)
+    else:
+        if target.get("collector", "linux") not in ("linux", "haos"):
+            raise ValueError(f"{key}: unsupported SSH collector")
+        prefix = target.get("credentials", "")
+        if (not re.fullmatch(r"[A-Z][A-Z0-9_]*", prefix) or not secrets.get(prefix + "_USERNAME")
+                or not secrets.get(prefix + "_PASSWORD")):
+            raise ValueError(f"{key}: missing SSH credentials")
+        if target.get("escalation") not in ("none", "sudo") or not 1 <= int(target["port"]) <= 65535:
+            raise ValueError(f"{key}: invalid SSH configuration")
+    for field in ("connect_timeout", "command_timeout", "collection_timeout"):
+        if field in target and (not math.isfinite(float(target[field])) or float(target[field]) <= 0):
+            raise ValueError(f"{key}: invalid {field}")
+    target["collection_timeout"] = min(float(target.get("collection_timeout", settings["collection_timeout"])),
+                                       settings["collection_timeout"])
+    return target
+
+
+def power_guest_ready(target, secrets, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        remaining = max(0.1, deadline - time.monotonic())
+        probe = {**target, "connect_timeout": min(float(target["connect_timeout"]), remaining),
+                 "command_timeout": min(float(target["command_timeout"]), remaining)}
+        try:
+            if probe["transport"] == "winrm":
+                windows_collection.probe(probe, secrets)
+            else:
+                client = open_discovery_ssh(probe, secrets)
+                try:
+                    limit = min(probe["command_timeout"], max(0.1, deadline - time.monotonic()))
+                    if probe.get("collector") == "haos":
+                        data = haos_collection.query(client, run_command, "network info", limit)
+                        _, macs = haos_collection.network_summary(data)
+                    else:
+                        macs = set()
+                    if not macs.intersection(probe["expected_macs"]):
+                        rc, links = run_command(client, "ip -j link show", limit)
+                        if rc:
+                            raise TimeoutError("Guest network identity probe not ready")
+                        macs = {m["address"].upper() for m in json.loads(links)
+                                if m.get("link_type") == "ether" and proxmox_power.MAC.fullmatch(m.get("address", ""))}
+                    if not macs.intersection(probe["expected_macs"]):
+                        raise ValueError("Guest MAC mismatch; refusing collection")
+                finally:
+                    client.close()
+            return
+        except windows_collection.WindowsError as exc:
+            if exc.status not in ("TIMEOUT", "UNREACHABLE"):
+                raise
+        except (paramiko.BadHostKeyException, paramiko.AuthenticationException):
+            raise
+        except paramiko.SSHException as exc:
+            if "not found in known_hosts" in str(exc):
+                raise
+        except (OSError, TimeoutError):
+            pass
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
+    raise TimeoutError("Guest readiness deadline exceeded")
+
+
+def refresh_guests(args, targets, secrets):
+    """Separate, opt-in and preview-first Proxmox power workflow."""
+    if args.no_power_management:
+        print("Guest power management: SKIPPED — disabled for this run")
+        return 0
+    config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+    settings, policies, groups, dependencies = guest_power.topology(config)
+    if args.apply and not settings["enabled"] and not args.acknowledge:
+        raise ValueError("guest_power.enabled is false; no power mutations permitted")
+    if args.host and not guest_power.GUEST_ID.fullmatch(args.host):
+        raise ValueError("Use exact scoped Proxmox guest ID (<scope>:<VMID>)")
+    node_limit = getattr(args, "node", None)
+    include_fresh = getattr(args, "include_fresh", False)
+    if include_fresh and (not args.host or args.recover or args.acknowledge):
+        raise ValueError("--include-fresh requires one exact --host and no recovery action")
+    if (args.recover or args.acknowledge) and (args.host or args.scope or node_limit):
+        raise ValueError("Recovery uses the journal's scopes/node; omit selectors")
+    if args.acknowledge and not args.apply:
+        raise ValueError("Manual restoration acknowledgement requires --apply")
+    if args.host and args.scope and args.host.split(":")[0] != args.scope:
+        raise ValueError("Host and scope selectors disagree")
+    root = linux_collection.output_root(config, args.config)
+    state_dir = BASE / "state"
+    state_dir.mkdir(mode=0o700, exist_ok=True)
+    journal_path = state_dir / "guest-power-journal.json"
+    with (state_dir / "collection.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        existing = json.loads(journal_path.read_text(encoding="utf-8")) if journal_path.exists() else None
+        incomplete = existing and existing.get("status") != "complete"
+        if incomplete and not (args.recover or args.acknowledge):
+            raise ValueError("Unfinished guest power journal; use --recover (preview) before a new run")
+        if (args.recover or args.acknowledge) and not incomplete:
+            raise ValueError("No unfinished guest power journal")
+        all_scopes = {t["scope"] for t in targets.values()
+                      if t.get("platform") == "proxmox" and t.get("enabled") and t.get("transport") == "ssh"}
+        if incomplete:
+            scopes = {k.split(":")[0] for k in existing["original"]}
+            node_limit = existing.get("node_limit")
+        elif node_limit:
+            node = targets.get(node_limit, {})
+            if node.get("platform") != "proxmox" or not node.get("enabled") or node.get("transport") != "ssh":
+                raise ValueError("Selected node is not an enabled Proxmox SSH target")
+            scopes = {node["scope"]}
+            if (args.scope and args.scope != node["scope"]
+                    or args.host and args.host.split(":")[0] != node["scope"]):
+                raise ValueError("Node and scope/host selectors disagree")
+        elif args.host or args.scope:
+            scopes = {args.scope or args.host.split(":")[0]}
+        else:
+            scopes = all_scopes.copy()
+        # Declarations can span clusters; include every directly or transitively
+        # related scope, without requiring unrelated offline clusters.
+        relations = list(groups.values()) + [[k, *v] for k, v in dependencies.items()]
+        while True:
+            expanded = set(scopes)
+            for relation in relations:
+                related = {k.split(":")[0] for k in relation}
+                if related & scopes:
+                    expanded.update(related)
+            if expanded == scopes:
+                break
+            scopes = expanded
+        if node_limit and len(scopes) != 1:
+            raise ValueError("Node-limited mode cannot verify declared cross-scope dependencies/resources")
+        if not scopes or not scopes.issubset(all_scopes):
+            raise ValueError("One or more declared Proxmox scopes have no enabled SSH target")
+        groups = {k: v for k, v in groups.items() if any(x.split(":")[0] in scopes for x in v)}
+        dependencies = {k: v for k, v in dependencies.items() if k.split(":")[0] in scopes}
+        adapter = proxmox_power.ProxmoxPower(
+            {k: t for k, t in targets.items() if t.get("scope") in scopes}, secrets,
+            open_discovery_ssh, run_command, settings["probe_timeout"], node_limit)
+
+        def registry_loader():
+            _, registry, archive = state_store.load(state_dir)
+            return registry, archive
+
+        def get_target(key, guest):
+            registry, _ = registry_loader()
+            return power_guest_target(key, guest, config, targets, registry, args.config, settings, secrets)
+
+        def collector(key, guest, verify):
+            target = get_target(key, guest)
+            registry, _ = registry_loader()
+            if target["transport"] == "winrm":
+                collect_windows_target(target, secrets, root, state_dir, verify)
+            else:
+                collect_linux_target(target, secrets, root, state_dir, registry, args.tailscale, verify)
+
+        def readiness(key, guest, timeout):
+            power_guest_ready(get_target(key, guest), secrets, timeout)
+
+        workflow = guest_power.PowerRun(journal_path, adapter, config, settings, policies, groups,
+                                        dependencies, registry_loader, collector, readiness)
+        config_changed = False
+        if incomplete:
+            # Preview and explicit manual acknowledgement are read-only with
+            # respect to guests; a changed policy never authorizes recovery.
+            config_changed = workflow.load(allow_config_change=True)
+            if config_changed and args.recover and args.apply:
+                raise ValueError("Deployment configuration changed; automatic recovery blocked. "
+                                 "Use --recover to inspect and --acknowledge --apply after restoring original states.")
+        live = workflow.snapshot()
+        no_interruptions = args.no_interruptions or bool(node_limit)
+        if node_limit:
+            print(f"Node-limited mode: {node_limit}; other nodes remain unobserved; interruptions forbidden")
+        registry, archive = registry_loader()
+        if incomplete:
+            print("Journal status:", workflow.journal.get("status", "unknown"))
+            if config_changed:
+                print("CONFIG_CHANGED — automatic recovery blocked; manual acknowledgement requires verified original states")
+            restored = True
+            for key, original in sorted(workflow.journal["original"].items()):
+                observed = live.get(key, {})
+                identity_ok = guest_power.same_identity(original, observed)
+                state_ok = original["state"] == observed.get("state")
+                restored &= identity_ok and state_ok
+                print(f"{key}: original={original['state']} expected={workflow.expected(key)['state']} "
+                      f"live={observed.get('state', 'unobserved')} "
+                      f"identity={'confirmed' if identity_ok else 'unverified'}")
+            if args.acknowledge:
+                if not restored:
+                    raise ValueError("Original guest identity or power state not restored; inspect the differences above")
+                workflow.journal.update(status="complete", incomplete=[], manually_acknowledged_at=utc_now())
+                if config_changed:
+                    workflow.journal["acknowledged_config_digest"] = guest_power.policy_digest(config)
+                workflow.save()
+                print("Verified original power states; journal acknowledged")
+                return 0
+            print("Confirmed outstanding changes:", ", ".join(workflow.outstanding()) or "none")
+            print("Ambiguous transitions requiring manual review:", ", ".join(sorted(workflow.ambiguous())) or "none")
+            if args.apply:
+                return int(not workflow.cleanup())
+            if restored:
+                print("Original identities and states match; --acknowledge --apply can close the journal")
+            else:
+                print("Review and restore original guest states before acknowledging the journal")
+            print("Recovery preview only; no power changes")
+            return 0
+        candidates, preblocked = [], {}
+        report_index = guest_power.report_index(root)
+        selected = [k for k in config.get("guests", {}) if guest_power.GUEST_ID.fullmatch(k)
+                    and k.split(":")[0] in scopes and (args.host is None or k == args.host)
+                    and (args.scope is None or k.split(":")[0] == args.scope)]
+        if args.host and args.host not in selected:
+            raise ValueError("Selected guest is not explicitly configured")
+        if node_limit:
+            if args.host and (args.host not in live or live[args.host]["node"] != node_limit):
+                raise ValueError("Selected guest is not confirmed on the selected node")
+            selected = [k for k in selected if k in live and live[k]["node"] == node_limit]
+        for key in sorted(selected):
+            if not guest_power.authorized(key, config, policies, registry, archive, "start"):
+                print(f"{key}: SKIPPED — automatic start excluded")
+                continue
+            if key not in live:
+                preblocked[key] = "Guest absent from fresh cluster evidence"
+                continue
+            if "unobserved-node" in live[key]["unknown"]:
+                message = f"Owner {live[key]['node']} unavailable or unobserved"
+                if args.host:
+                    preblocked[key] = message
+                else:
+                    print(f"{key}: SKIPPED — {message}")
+                continue
+            if live[key]["state"] == "running":
+                print(f"{key}: SKIPPED — already running; use ordinary collection")
+                continue
+            if not include_fresh and not guest_power.stale(key, config, policies, settings, registry, root, index=report_index):
+                print(f"{key}: SKIPPED — successful report is fresh")
+                continue
+            try:
+                get_target(key, live[key])
+            except (ValueError, KeyError, TypeError, windows_collection.WindowsError) as exc:
+                preblocked[key] = str(exc)
+                continue
+            candidates.append(key)
+        # Reject any candidate whose declared temporarily-started dependency
+        # cannot pass collector configuration/credential preflight.
+        def valid_dependencies(key, visited):
+            for dep in policies.get(key, {}).get("depends_on", []):
+                if dep in visited:
+                    continue
+                visited.add(dep)
+                if dep in live and live[dep]["state"] == "stopped":
+                    get_target(dep, live[dep])
+                valid_dependencies(dep, visited)
+        for key in candidates.copy():
+            try:
+                valid_dependencies(key, set())
+            except (ValueError, KeyError, TypeError, windows_collection.WindowsError) as exc:
+                preblocked[key] = f"Dependency configuration: {exc}"
+                candidates.remove(key)
+        steps, blocked = guest_power.build_plan(live, candidates, config, policies, groups, dependencies,
+                                               registry, archive, no_interruptions)
+        if include_fresh:
+            for step in steps:
+                if step["action"] == "collect":
+                    step["reason"] = "explicit single-guest refresh (freshness override)"
+        for key, why in sorted({**preblocked, **blocked}.items()):
+            print(f"{key}: BLOCKED — {why}")
+        print("Guest power plan:")
+        for key in sorted({s["key"] for s in steps} | set(candidates)):
+            guest = live[key]
+            print(f"  {key}: {guest['state']}; resources={', '.join(guest['resources']) or 'none'}; "
+                  f"dependencies={', '.join(sorted(dependencies.get(key, ()))) or 'none'}")
+        for index, step in enumerate(steps, 1):
+            guest = live[step["key"]]
+            print(f"  {index}. {step['key']} ({guest['node']}/{guest['kind']}): "
+                  f"{step['action']} — {step['reason']}")
+        if not settings["enabled"]:
+            print("Power management is disabled in configuration; this is a read-only preview")
+        if not args.apply:
+            print("Preview only; no power changes")
+            return int(bool(preblocked or blocked))
+        if not steps:
+            return int(bool(preblocked or blocked))
+        if existing:
+            history = state_dir / "guest-power-history"
+            history.mkdir(mode=0o700, exist_ok=True)
+            guest_power.durable_json(history / f"{time.time_ns()}.json", existing)
+        ok = workflow.execute(steps, live, no_interruptions)
+        return int(not ok or bool(preblocked or blocked))
+
+
+
+def physical_wake_probe(target, secrets, mac, remaining=30):
+    """Distinguish unavailable from authentication/identity failure."""
+    target = {**target, "key": "target:" + target["name"], "expected_macs": {mac},
+              "connect_timeout": min(float(target["connect_timeout"]), remaining),
+              "command_timeout": min(float(target["command_timeout"]), remaining)}
+    if target["transport"] == "winrm":
+        try:
+            windows_collection.probe(target, secrets)
+            return True
+        except windows_collection.WindowsError as exc:
+            if exc.status in ("TIMEOUT", "UNREACHABLE"):
+                return False
+            raise
+    try:
+        client = open_discovery_ssh(target, secrets)
+        try:
+            rc, name = run_command(client, "hostname -s", target["command_timeout"])
+            expected = target.get("expected_hostname") or target["name"]
+            if rc or name.casefold() != expected.casefold():
+                raise ValueError("Wake target hostname mismatch")
+            rc, links = run_command(client, "ip -j link show", target["command_timeout"])
+            if rc:
+                raise ValueError("Wake target network identity unavailable")
+            macs = {m["address"].upper() for m in json.loads(links)
+                    if m.get("link_type") == "ether" and proxmox_power.MAC.fullmatch(m.get("address", ""))}
+            if mac not in macs:
+                raise ValueError("Wake target Ethernet MAC mismatch")
+            return True
+        finally:
+            client.close()
+    except (paramiko.BadHostKeyException, paramiko.AuthenticationException):
+        raise
+    except (paramiko.ssh_exception.NoValidConnectionsError, OSError, TimeoutError):
+        return False
+
+
+def wake_host(args, targets, secrets):
+    """Send an explicitly requested WOL packet independently of OS access."""
+    config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+    plan = host_wake.settings(config, targets, args.host)
+    if not plan["enabled"]:
+        raise ValueError("host_wake.enabled or target wake policy is disabled")
+    target = targets[args.host]
+    mode = getattr(args, "wait_for", None) or "network"
+    wait = getattr(args, "wait", False)
+    override = getattr(args, "timeout", None)
+    if not wait and (getattr(args, "wait_for", None) or override is not None):
+        raise ValueError("--wait-for and --timeout require --wait for wake")
+    timeout = host_wait.timeout_value(override, plan["timeout"])
+    if wait and mode in ("service", "authenticated") and target.get("transport") not in ("ssh", "winrm"):
+        raise ValueError("Selected wake readiness mode requires a configured SSH/WinRM transport")
+    state_dir = BASE / "state"
+    state_dir.mkdir(mode=0o700, exist_ok=True)
+    with (state_dir / "collection.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # The relay validates the connected LAN immediately before transmission.
+        # No target OS connection or credentials are required to send WOL.
+        info = host_wake.relay_command(plan, targets, secrets, open_discovery_ssh, run_command, send=True)
+        print(f"{args.host}: MAGIC_PACKET_SENT — relay={plan['relay']}/{info['interface']}, "
+              f"broadcast={plan['broadcast']}:{plan['port']}, MAC={plan['mac']}", flush=True)
+        if not wait:
+            print("Transmission complete; physical power state not verified")
+            return 0
+        # Default wait is credential-independent: ICMP reply or listening TCP
+        # service. Authenticated readiness remains explicit, with the full
+        # configured per-command timeout rather than a hard-coded 10 seconds.
+        try:
+            with guest_power.bounded(timeout, "Host wake readiness"):
+                if mode == "authenticated":
+                    def probe(remaining):
+                        return physical_wake_probe(target, secrets, plan["mac"], remaining)
+                    ready = host_wait.poll(probe, bool, timeout, f"{args.host}: WAITING_FOR_AUTHENTICATION")
+                else:
+                    network = host_wait.NetworkProbe(target)
+                    predicate = (lambda o: o.tcp == "open") if mode == "service" else (lambda o: o.reachable)
+                    ready = host_wait.poll(network.sample, predicate, timeout, f"{args.host}: WAITING_FOR_{mode.upper()}")
+        except (windows_collection.WindowsError, ValueError, KeyError, paramiko.SSHException, OSError) as exc:
+            detail = exc.status if isinstance(exc, windows_collection.WindowsError) else type(exc).__name__
+            print(f"{args.host}: SENT_UNVERIFIED — {mode} readiness failed ({detail})")
+            return 1
+        if not ready:
+            print(f"{args.host}: SENT_UNVERIFIED — {mode} readiness deadline exceeded")
+            return 1
+        if mode == "authenticated":
+            print(f"{args.host}: READY — authenticated hostname and Ethernet MAC confirmed")
+        elif mode == "service":
+            print(f"{args.host}: SERVICE_READY — configured TCP port is listening; OS authentication not checked")
+        else:
+            print(f"{args.host}: REACHABLE — network response received; OS authentication not checked")
+        return 0
+
+
+
+def shutdown_guest(args, config, targets, secrets, registry, archive):
+    """Stop one explicitly selected PVE guest; never restore or stop dependents."""
+    key = args.host
+    settings, policies, _, dependencies = guest_power.topology(config)
+    if not guest_power.authorized(key, config, policies, registry, archive, "interrupt"):
+        raise ValueError(f"{key}: guest policy forbids shutdown")
+    dependents = host_shutdown.reverse_dependents(key, dependencies)
+    scopes = {k.split(":")[0] for k in {key, *dependents}}
+    selected = {name: target for name, target in targets.items()
+                if target.get("platform") == "proxmox" and target.get("scope") in scopes}
+    eligible_scopes = {t["scope"] for t in selected.values()
+                       if t.get("enabled") and t.get("transport") == "ssh"}
+    if not scopes.issubset(eligible_scopes):
+        raise ValueError("Selected guest or declared dependent has no enabled Proxmox scope")
+    adapter = proxmox_power.ProxmoxPower(selected, secrets, open_discovery_ssh,
+                                         run_command, settings["probe_timeout"])
+    live = adapter.snapshot()
+    guest = live.get(key)
+    if not guest or not guest.get("fingerprint"):
+        raise ValueError(f"{key}: live guest ownership or configuration unobserved")
+    host_shutdown.prevent_controller_shutdown(guest.get("name"), config.get("guests", {}).get(key, {}).get("name"))
+    if guest["state"] == "stopped":
+        print(f"{key}: ALREADY_STOPPED — hypervisor confirmed")
+        return 0
+    if guest["state"] != "running":
+        raise ValueError(f"{key}: locked, HA-managed, pending or unknown guest state")
+    blocked = [dep for dep in sorted(dependents) if dep not in live or live[dep]["state"] != "stopped"]
+    if blocked:
+        raise ValueError(f"{key}: running or unobserved dependents prevent shutdown: {', '.join(blocked)}")
+    use_hypervisor = args.via == "hypervisor"
+    force = getattr(args, "force", False)
+    if force and use_hypervisor:
+        raise ValueError("--force is supported only for Windows OS shutdown, not the hypervisor")
+    timeout = host_wait.timeout_value(getattr(args, "timeout", None), settings["shutdown_timeout"])
+    if not use_hypervisor:
+        target = power_guest_target(key, guest, config, targets, registry, args.config, settings, secrets)
+        if args.via not in (None, target["transport"]):
+            raise ValueError("Guest OS shutdown requires its configured SSH or WinRM transport")
+        if force and target["transport"] != "winrm":
+            raise ValueError("--force is supported only for Windows OS shutdown")
+    # Do not let new ownership/state or a dependent start go unnoticed between
+    # resolution and dispatch. The PVE adapter also guards the target on-node.
+    fresh = adapter.snapshot()
+    if key not in fresh or not guest_power.same_state(guest, fresh[key]):
+        raise ValueError(f"{key}: guest changed before shutdown")
+    if any(dep not in fresh or fresh[dep]["state"] != "stopped" for dep in dependents):
+        raise ValueError(f"{key}: dependent changed before shutdown")
+    method = "hypervisor" if use_hypervisor else target["transport"]
+    print(f"{key}: SHUTDOWN_INTENT — {method} ({guest['node']}/{guest['kind']})"
+          + ("; Windows applications may be forcibly closed" if force else ""), flush=True)
+    try:
+        if use_hypervisor:
+            adapter.change(guest, "stopped", timeout)
+        elif method == "winrm":
+            host_shutdown.windows_shutdown(target, secrets, force=force)
+        else:
+            host_shutdown.ssh_shutdown(target, secrets, open_discovery_ssh, run_command)
+    except host_shutdown.UnverifiedShutdown:
+        print(f"{key}: request not acknowledged; checking hypervisor without retry", flush=True)
+    except (OSError, paramiko.SSHException, ValueError) as exc:
+        # Guard rejection or ambiguous delivery; one read can establish that
+        # the guest stopped, but never resend an unacknowledged power command.
+        after = adapter.snapshot().get(key)
+        if after and guest_power.same_identity(guest, after) and after["state"] == "stopped":
+            print(f"{key}: SHUTDOWN_CONFIRMED — stopped")
+            return 0
+        raise exc
+    try:
+        with guest_power.bounded(timeout, "Guest shutdown verification"):
+            host_shutdown.confirm_guest_stopped(adapter, key, guest, timeout)
+    except (OSError, ValueError, paramiko.SSHException) as exc:
+        raise host_shutdown.UnverifiedShutdown("Could not confirm guest stopped; check hypervisor") from exc
+    print(f"{key}: SHUTDOWN_CONFIRMED — stopped")
+    return 0
+
+
+def shutdown_host(args, targets, secrets):
+    """Independent, explicit manual shutdown; no automated power restoration."""
+    config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+    host_shutdown.enabled(config)
+    state_dir = BASE / "state"
+    state_dir.mkdir(mode=0o700, exist_ok=True)
+    with (state_dir / "collection.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        journal_path = state_dir / "guest-power-journal.json"
+        if journal_path.exists() and json.loads(journal_path.read_text(encoding="utf-8")).get("status") != "complete":
+            raise ValueError("Unfinished guest power journal; reconcile before shutdown")
+        _, registry, archive = state_store.load(state_dir)
+        if args.host not in targets and guest_power.GUEST_ID.fullmatch(args.host):
+            return shutdown_guest(args, config, targets, secrets, registry, archive)
+        target = host_shutdown.physical_target(config, targets, args.host, args.via, registry, archive)
+        force = getattr(args, "force", False)
+        wait = getattr(args, "wait", False)
+        override = getattr(args, "timeout", None)
+        if force and target["transport"] != "winrm":
+            raise ValueError("--force is supported only for Windows OS shutdown")
+        if override is not None and not wait:
+            raise ValueError("--timeout requires --wait for physical shutdown")
+        timeout = host_wait.timeout_value(override, target["shutdown_timeout"])
+        network, baseline = None, None
+        if wait:
+            network = host_wait.NetworkProbe(target)
+            with guest_power.bounded(min(10, timeout), "Shutdown reachability preflight"):
+                baseline = network.sample(min(10, timeout))
+            if not baseline.reachable:
+                raise ValueError("Cannot establish pre-shutdown network reachability; no request sent")
+            print(f"{args.host}: BEFORE_SHUTDOWN — {baseline}", flush=True)
+        print(f"{args.host}: SHUTDOWN_INTENT — {target['transport']}"
+              + ("; Windows applications may be forcibly closed" if force else ""), flush=True)
+        acknowledged = True
+        try:
+            if target["transport"] == "winrm":
+                host_shutdown.windows_shutdown(target, secrets, force=force)
+            else:
+                host_shutdown.ssh_shutdown(target, secrets, open_discovery_ssh, run_command)
+        except host_shutdown.UnverifiedShutdown:
+            if not wait:
+                raise
+            acknowledged = False
+            print(f"{args.host}: request not acknowledged; checking network without retry", flush=True)
+        if acknowledged:
+            print(f"{args.host}: SHUTDOWN_REQUESTED — OS request acknowledged; physical power state not verified")
+        if not wait:
+            return 0
+        try:
+            with guest_power.bounded(timeout, "Host shutdown verification"):
+                stopped = host_wait.poll(network.sample, lambda o: o.offline_after(baseline), timeout,
+                                         f"{args.host}: WAITING_FOR_NETWORK_SILENCE", consecutive=3)
+        except (OSError, ValueError) as exc:
+            raise host_shutdown.UnverifiedShutdown("Network verification failed after shutdown request") from exc
+        if not stopped:
+            raise host_shutdown.UnverifiedShutdown("Network silence not established before deadline")
+        print(f"{args.host}: NETWORK_UNREACHABLE — three consecutive silent probes; physical power state not verified")
+        return 0
+
 
 
 def collect_config(args, targets, secrets):
@@ -1090,6 +1655,33 @@ def main():
         command = sub.add_parser(action)
         command.add_argument("--host")
         command.add_argument("--refresh", action="store_true", help="Refresh hypervisor discovery before selecting running guests")
+    power = sub.add_parser("refresh-guests", help="Preview or apply opt-in temporary Proxmox guest refresh")
+    power.add_argument("--host", help="Exact scoped guest ID")
+    power.add_argument("--scope", help="Limit to one Proxmox cluster/standalone scope")
+    power.add_argument("--node", help="Limit power actions to one quorate online Proxmox node; no interruptions")
+    power.add_argument("--apply", action="store_true", help="Execute power plan (requires global opt-in)")
+    power.add_argument("--include-fresh", action="store_true", help="Override freshness for one explicit --host; all safety policy still applies")
+    power.add_argument("--no-power-management", action="store_true", help="Skip the entire workflow")
+    power.add_argument("--no-interruptions", action="store_true", help="Forbid interruption of running guests")
+    recovery = power.add_mutually_exclusive_group()
+    recovery.add_argument("--recover", action="store_true", help="Preview or restore confirmed journaled changes")
+    recovery.add_argument("--acknowledge", action="store_true", help="Verify original states after manual reconciliation")
+    power.add_argument("--no-tailscale", dest="tailscale", action="store_false")
+    power.set_defaults(tailscale=True)
+    wake = sub.add_parser("wake-host", help="Send a Wake-on-LAN packet to an explicitly configured physical host")
+    wake.add_argument("--host", required=True, help="Exact direct physical target key")
+    wake.add_argument("--wait", action="store_true", help="Wait for network reachability after sending WOL")
+    wake.add_argument("--wait-for", choices=("network", "service", "authenticated"),
+                      help="Readiness evidence with --wait: network (default), TCP service, or authenticated OS identity")
+    wake.add_argument("--timeout", type=float, help="Override wake readiness timeout (1–600 seconds)")
+    wake.add_argument("--apply", action="store_true", help=argparse.SUPPRESS)  # legacy CLI compatibility
+    shutdown = sub.add_parser("shutdown-host", help="Gracefully shut down one explicitly authorized host or Proxmox guest")
+    shutdown.add_argument("--host", required=True, help="Exact direct physical target key or scoped Proxmox guest ID")
+    shutdown.add_argument("--via", choices=("ssh", "winrm", "hypervisor"),
+                          help="Use configured OS transport (default), or explicitly select Proxmox guest shutdown")
+    shutdown.add_argument("--wait", action="store_true", help="For physical targets, wait for sustained network silence; guests always use PVE status")
+    shutdown.add_argument("--timeout", type=float, help="Override shutdown verification timeout (1–600 seconds)")
+    shutdown.add_argument("--force", action="store_true", help="Windows OS shutdown only: explicitly allow forced application closure; unsaved work may be lost")
     config_scan = sub.add_parser("collect-config", help="Collect selected local configuration and package drift")
     config_scan.add_argument("--host")
     config_scan.add_argument("--include-guests", action="store_true", help="Include cached, managed running Linux guests")
@@ -1157,7 +1749,7 @@ def main():
             return 1
     try:
         targets = load_config(args.config)
-        if getattr(args, "host", None) and args.action not in ("collect-linux", "collect-config", "collect-windows", "winrm-check"):
+        if getattr(args, "host", None) and args.action not in ("collect-linux", "collect-config", "collect-windows", "winrm-check", "refresh-guests", "wake-host", "shutdown-host"):
             if args.host not in targets:
                 parser.error("Unknown target: " + args.host)
             targets = {args.host: targets[args.host]}
@@ -1169,6 +1761,33 @@ def main():
     except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError, sqlite3.Error):
         print("Invalid configuration or credentials file permissions", file=sys.stderr)
         return 2
+    if args.action == "wake-host":
+        try:
+            return wake_host(args, targets, secrets)
+        except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError, paramiko.SSHException,
+                windows_collection.WindowsError, subprocess.SubprocessError) as exc:
+            detail = str(exc) if type(exc) is ValueError or isinstance(exc, windows_collection.WindowsError) else type(exc).__name__
+            print(f"Host wake: ERROR — {detail}", file=sys.stderr)
+            return 1
+    if args.action == "shutdown-host":
+        try:
+            return shutdown_host(args, targets, secrets)
+        except host_shutdown.UnverifiedShutdown as exc:
+            print(f"{args.host}: SHUTDOWN_UNVERIFIED — {exc}; inspect the target before retrying", file=sys.stderr)
+            return 1
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, yaml.YAMLError,
+                paramiko.SSHException, windows_collection.WindowsError, subprocess.SubprocessError) as exc:
+            detail = str(exc) if type(exc) is ValueError or isinstance(exc, windows_collection.WindowsError) else type(exc).__name__
+            print(f"Host shutdown: ERROR — {detail}", file=sys.stderr)
+            return 1
+    if args.action == "refresh-guests":
+        try:
+            return refresh_guests(args, targets, secrets)
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, yaml.YAMLError,
+                paramiko.SSHException, windows_collection.WindowsError) as exc:
+            detail = str(exc) if type(exc) is ValueError else type(exc).__name__
+            print(f"Guest refresh: ERROR — {detail}", file=sys.stderr)
+            return 1
     if args.action in ("collect-windows", "winrm-check"):
         try:
             return collect_windows(args, targets, secrets, args.action == "winrm-check")
