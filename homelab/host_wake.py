@@ -5,7 +5,6 @@ import math
 import re
 import shlex
 import socket
-import time
 
 MAC = re.compile(r"^(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$")
 IFACE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,62}$")
@@ -28,7 +27,7 @@ def settings(config, targets, name):
     if target.get("enabled") is not True or target.get("parent_guest"):
         raise ValueError("Wake target must be an enabled direct physical host")
     global_settings = config.get("host_wake", {})
-    if not isinstance(global_settings, dict) or set(global_settings) - {"enabled"}:
+    if not isinstance(global_settings, dict) or set(global_settings) - {"enabled", "timeout"}:
         raise ValueError("Invalid host_wake configuration")
     opt_in = global_settings.get("enabled", False)
     if type(opt_in) is not bool:
@@ -58,7 +57,10 @@ def settings(config, targets, name):
     if interface is not None and (not isinstance(interface, str) or not IFACE.fullmatch(interface)):
         raise ValueError("Invalid wake relay interface")
     port = wake.get("port", 9)
-    timeout = wake.get("timeout", 180)
+    global_timeout = global_settings.get("timeout", 300)
+    if type(global_timeout) not in (int, float) or not math.isfinite(global_timeout) or not 1 <= global_timeout <= 600:
+        raise ValueError("host_wake.timeout must be 1–600 seconds")
+    timeout = wake.get("timeout", global_timeout)
     if type(port) is not int or port not in (7, 9):
         raise ValueError("Wake UDP port must be 7 or 9")
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 1 <= timeout <= 600:

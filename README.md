@@ -189,7 +189,7 @@ for scope, data minimization, recursive script roots and optional exact source a
 
 | Platform | Host-side discovery |
 |---|---|
-| Proxmox VE | `qm list`, `qm status`, **allowlisted** fields from `qm config`; `pct list`, `pct status`, **allowlisted** fields from `pct config`; cluster PCI/USB resource mappings |
+| Proxmox VE | `qm list`, `qm status`, **allowlisted** fields from `qm config`; `pct list`, `pct status`, **allowlisted** fields from `pct config`; cluster PCI/USB resource mappings and replicated guest configurations |
 | Unraid | Libvirt VM resources from `virsh dominfo`, disks from `domblklist`, networks from `domiflist`; native LXC status + **allowlisted** entries in each LXC `config` file (including ich777's plugin, provided the container path is discoverable) |
 | TrueNAS SCALE | Read-only filtered `midclt` queries: `vm.query` and, where supported, `virt.instance.query`; both adapt to API availability. Native LXC status/config where LXC CLI is available |
 | Debian | Libvirt VM details where `virsh` is installed and accessible; otherwise treated as a host or guest OS |
@@ -205,7 +205,20 @@ execute or tokenize these arguments. The VM's `settings` list contains an
 `args` entry when configured and opted in. The virtualization section records
 `qemu_args_collection` as enabled or disabled, and each QEMU VM records
 `config_status`; a failed read is not evidence that no extra arguments exist.
-LXC and the remaining Proxmox configuration allowlists are unchanged.
+The same opt-in applies to replicated configurations.
+
+Each Proxmox report also includes `virtualization.cluster_guest_configs`:
+a read-only view of the allowlisted top-level settings stored in
+`/etc/pve/nodes/<node>/qemu-server/*.conf` and `/etc/pve/nodes/<node>/lxc/*.conf`
+on the reporting node. Proxmox pmxcfs replicates these files, so they can be
+available even for a powered-off node. Pending changes and snapshot sections
+are excluded; raw configuration files and non-allowlisted fields are not
+exported. Node directories are observed configuration owners, not proof of
+current cluster membership or online state. Duplicate VMIDs or incomplete
+reads are explicitly marked; unavailable lists are not reported as empty.
+The stored view may be stale, particularly without quorum. Existing local
+VM/LXC runtime observations remain separate. The cluster view never authorizes
+power actions or replaces live placement, resource and quorum checks.
 
 TrueNAS virtualization internals and APIs have changed between releases; queries may be unavailable or return empty lists. Virtualization discovery is best-effort. The Unraid LXC plugin can use a custom image directory. If its containers are missing, rerun with `--lxc-path /mnt/cache/lxc` (substitute the actual directory configured in the plugin).
 

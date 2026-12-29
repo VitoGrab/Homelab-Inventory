@@ -19,6 +19,22 @@ class QemuArgsTests(unittest.TestCase):
         self.assertEqual(self.resources(args), ([], []))
         self.assertEqual(self.resources(''), ([], []))
 
+    def test_observed_virtual_watchdog_cpu_disk_identity_and_tcp_display(self):
+        for raw in ('-device i6300esb,id=watchdog0 -watchdog-action reset',
+                    '-set device.scsi0.vendor=Example -set device.scsi0.product="Virtual Disk"',
+                    '-cpu host,+vmx', '-cpu cortex-a76', '-vnc 0.0.0.0:77'):
+            with self.subTest(raw=raw):
+                self.assertEqual(self.resources(raw), ([], []))
+
+    def test_arbitrary_set_vnc_and_watchdog_options_not_implicitly_trusted(self):
+        for raw in ('-set device.scsi0.drive=/dev/sda',
+                    '-set device.other.host=0000:01:00.0',
+                    '-vnc unix:/tmp/shared.sock', '-vnc :77,websocket=1234',
+                    '-watchdog-action unknown',
+                    '-device i6300esb,host=/dev/watchdog'):
+            with self.subTest(raw=raw):
+                self.assertTrue(self.resources(raw)[1])
+
     def test_real_vfio_is_correlated_with_native_hostpci(self):
         resources, unknown = self.resources('-device vfio-pci,host=0000:01:00.0')
         expected, _ = pve.hardware_resources({"hostpci0": "01:00.0"}, "pve-a", "lab",

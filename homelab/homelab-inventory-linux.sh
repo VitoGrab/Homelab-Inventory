@@ -295,9 +295,12 @@ write_docker() {
 # configs, cloud-init payloads, or shell startup commands. Raw extra QEMU
 # arguments are a separate explicit opt-in because they may contain secrets.
 write_config_items() {
-    local content=${1-} kind=$2 indent=$3 line key value count=0
+    local content=${1-} kind=$2 indent=$3 top_level_only=${4:-false} line key value count=0
     local -a pairs=()
     while IFS= read -r line; do
+        # The replicated PVE file stores [PENDING] and snapshots after
+        # the active top-level configuration. Never merge those sections.
+        if [[ "$top_level_only" == true && "$line" =~ ^[[:space:]]*\[ ]]; then break; fi
         [[ "$line" == *:* ]] || continue
         key=${line%%:*}
         value=${line#*:}
@@ -307,7 +310,7 @@ write_config_items() {
             if [[ "$key" == args ]]; then
                 [[ "$INCLUDE_QEMU_ARGS" == true ]] || continue
             else
-                [[ "$key" =~ ^(name|cores|sockets|cpu|memory|balloon|numa|onboot|ostype|bios|machine|agent|boot|bootdisk|scsihw|vga|net[0-9]+|scsi[0-9]+|virtio[0-9]+|sata[0-9]+|ide[0-9]+|efidisk[0-9]+|tpmstate[0-9]+|hostpci[0-9]+|usb[0-9]+|startup|hotplug|tags|protection)$ ]] || continue
+                [[ "$key" =~ ^(name|cores|sockets|cpu|memory|balloon|numa|onboot|ostype|arch|kvm|bios|machine|agent|boot|bootdisk|scsihw|vga|audio[0-9]+|watchdog|net[0-9]+|scsi[0-9]+|virtio[0-9]+|sata[0-9]+|ide[0-9]+|efidisk[0-9]+|tpmstate[0-9]+|hostpci[0-9]+|usb[0-9]+|startup|hotplug|tags|protection)$ ]] || continue
             fi
         elif [[ "$kind" == pct ]]; then
             [[ "$key" =~ ^(arch|cores|cpulimit|cpuunits|features|hostname|memory|net[0-9]+|onboot|ostype|rootfs|mp[0-9]+|swap|unprivileged|startup|tags|protection|nameserver|searchdomain)$ ]] || continue
@@ -560,6 +563,101 @@ print(json.dumps(sorted(result, key=lambda x: x["id"]), ensure_ascii=True,
     done
 }
 
+
+# pmxcfs replicates guest config independently of runtime. Read all node
+# directories on this node only; never SSH to inactive peers or claim state.
+# The same allowlist (and args opt-in) applies as for local qm/pct config.
+write_proxmox_cluster_guest_configs() {
+    local root=${1:-/etc/pve/nodes} nodepath node kind subdir listkey base file id config
+    local bad=0 count=0 rc
+    local -a nodepaths=()
+    local -A seen=() duplicates=()
+    echo '  cluster_guest_configs:'
+    kv 4 source pmxcfs
+    kv 4 config_layer current_top_level
+    kv 4 runtime_state not_collected
+    if [[ ! -d "$root" || ! -r "$root" || ! -x "$root" || -L "$root" ]]; then
+        kv 4 status unavailable
+        echo '    nodes: null'
+        return
+    fi
+    for nodepath in "$root"/*; do
+        [[ -e "$nodepath" || -L "$nodepath" ]] || continue
+        node=${nodepath##*/}
+        if [[ ! -d "$nodepath" || -L "$nodepath" || ! "$node" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+            bad=1
+            continue
+        fi
+        nodepaths+=("$nodepath")
+    done
+    if ((${#nodepaths[@]} == 0)); then
+        kv 4 status unavailable
+        echo '    nodes: null'
+        return
+    fi
+    echo '    nodes:'
+    for nodepath in "${nodepaths[@]}"; do
+        node=${nodepath##*/}
+        printf '      - node: '; yaml_string "$node"; printf '\n'
+        for kind in qm pct; do
+            if [[ "$kind" == qm ]]; then
+                subdir=qemu-server; listkey=virtual_machines
+            else
+                subdir=lxc; listkey=system_containers
+            fi
+            base="$nodepath/$subdir"
+            if [[ ! -d "$base" || ! -r "$base" || ! -x "$base" || -L "$base" ]]; then
+                kv 8 "${listkey}_status" unavailable
+                printf '        %s: null\n' "$listkey"
+                bad=1
+                continue
+            fi
+            count=0
+            rc=0
+            for file in "$base"/*.conf; do
+                [[ -e "$file" || -L "$file" ]] || continue
+                id=${file##*/}; id=${id%.conf}
+                if [[ ! "$id" =~ ^[1-9][0-9]*$ || ! -f "$file" || -L "$file" ]]; then
+                    rc=1
+                    continue
+                fi
+                if ((count == 0)); then printf '        %s:\n' "$listkey"; fi
+                printf '          - id: '; yaml_string "$id"; printf '\n'
+                if [[ -n "${seen[$id]+x}" ]]; then
+                    duplicates[$id]=1
+                    bad=1
+                fi
+                seen[$id]=1
+                if config=$(cat -- "$file" 2>/dev/null) && [[ -n "$config" ]]; then
+                    kv 12 config_status ok
+                else
+                    kv 12 config_status unreadable_or_empty
+                    config=""
+                    rc=1
+                fi
+                write_config_items "$config" "$kind" 12 true
+                ((count+=1))
+            done
+            if ((count == 0)); then printf '        %s: []\n' "$listkey"; fi
+            if ((rc == 0)); then
+                kv 8 "${listkey}_status" ok
+            else
+                kv 8 "${listkey}_status" partial
+                bad=1
+            fi
+        done
+    done
+    if ((${#duplicates[@]})); then
+        echo '    duplicate_vmids:'
+        for id in "${!duplicates[@]}"; do
+            printf '      - '; yaml_string "$id"; printf '\n'
+        done
+    else
+        echo '    duplicate_vmids: []'
+    fi
+    if ((bad)); then kv 4 status partial; else kv 4 status ok; fi
+}
+
 # Read-only host-level VM inventories. A guest scan is still required for
 # services and nested Docker workloads.
 write_virtualization() {
@@ -572,6 +670,7 @@ write_virtualization() {
             kv 2 qemu_args_collection disabled
         fi
         write_proxmox_resource_mappings
+        write_proxmox_cluster_guest_configs
         local id config state rc
         local vmids ctids
         vmids=$(qm list 2>/dev/null | awk 'NR>1 && $1 ~ /^[0-9]+$/ {print $1}' || true)

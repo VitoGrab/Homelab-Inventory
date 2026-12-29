@@ -13,6 +13,7 @@ target. OS transport and OS credentials are not required to send WOL. The exampl
 ```yaml
 host_wake:
   enabled: false
+  timeout: 300  # default post-wake readiness deadline
 
 targets:
   desktop01:
@@ -25,7 +26,7 @@ targets:
       # interface: vmbr0
       # enabled: true
       # port: 9
-      # timeout: 180
+      # timeout: 300  # optional per-target override
 ```
 
 The MAC must be the verified MAC of the physical adapter which supports
@@ -68,8 +69,9 @@ Optionally wait for the host to answer over the network **after** sending:
 ../.venv/bin/python collect-inventory.py wake-host --host desktop01 --wait --timeout 120
 ```
 
-The wait prints progress, uses a monotonic deadline (default `wake.timeout`,
-180 seconds; override with `--timeout`, 1–600 seconds), and never
+The wait prints progress, uses a monotonic deadline (default 300 seconds,
+configured by `host_wake.timeout`, overridden by per-target `wake.timeout`
+and finally `--timeout`; 1–600 seconds), and never
 requires OS credentials by default. Choose the evidence explicitly if
 needed:
 
@@ -106,6 +108,7 @@ storage/network availability and guest autostart.
 Offline tests simulate relay validation, exact packet bytes, global
 opt-in, hostname mismatch, sending without target credentials and optional readiness. Live packet delivery
 and physical wake have been confirmed by the operator on a Windows
-workstation and a Proxmox node. The Proxmox wake/collection/shutdown cycle
-was confirmed. Windows collection after wake succeeded, but the original
-Windows readiness and shutdown paths require re-testing with this update.
+workstation and a Proxmox node. Complete wake, collection and graceful
+shutdown cycles were subsequently confirmed on both. Windows WinRM can
+start with an automatic delayed start; the longer default allows for that
+service readiness delay.

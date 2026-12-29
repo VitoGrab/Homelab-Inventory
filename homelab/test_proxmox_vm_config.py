@@ -23,6 +23,7 @@ def collect_virtualization(enabled):
     mock = """
 platform=proxmox
 write_proxmox_resource_mappings() { :; }
+write_proxmox_cluster_guest_configs() { :; }
 qm() {
     case "$*" in
         list) printf 'VMID NAME STATUS\\n100 vm100 running\\n101 vm101 stopped\\n102 vm102 stopped\\n103 vm103 stopped\\n';;

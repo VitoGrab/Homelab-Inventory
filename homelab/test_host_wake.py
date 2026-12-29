@@ -34,8 +34,19 @@ class HostWakeTests(unittest.TestCase):
         self.assertTrue(plan["enabled"])
         self.assertEqual(plan["mac"], MAC)
         self.assertEqual(plan["port"], 9)
+        self.assertEqual(plan["timeout"], 300)
         cfg["targets"]["desktop"]["parent_guest"] = "lab:100"
         with self.assertRaisesRegex(ValueError, "direct"):
+            host_wake.settings(cfg, cfg["targets"], "desktop")
+
+    def test_global_timeout_and_target_override(self):
+        cfg = config()
+        cfg["host_wake"]["timeout"] = 360
+        self.assertEqual(host_wake.settings(cfg, cfg["targets"], "desktop")["timeout"], 360)
+        cfg["targets"]["desktop"]["wake"]["timeout"] = 90
+        self.assertEqual(host_wake.settings(cfg, cfg["targets"], "desktop")["timeout"], 90)
+        cfg["host_wake"]["timeout"] = 0
+        with self.assertRaises(ValueError):
             host_wake.settings(cfg, cfg["targets"], "desktop")
 
     def test_reject_invalid_mac_broadcast_and_relay(self):

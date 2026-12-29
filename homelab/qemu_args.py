@@ -5,6 +5,7 @@ Unrecognized options remain reviewable; no arbitrary QEMU args are trusted.
 This standard-library source is also used on the Proxmox node.
 """
 import hashlib
+import ipaddress
 import json
 import re
 import shlex
@@ -24,7 +25,7 @@ VIRTUAL_DEVICES = {
     "virtio-rng-pci", "virtio-rng-device", "virtio-balloon-pci", "virtio-balloon-device",
     "virtio-gpu-pci", "virtio-gpu-device", "virtio-vga", "VGA", "qxl", "qxl-vga",
     "pci-bridge", "pcie-root-port", "pcie-pci-bridge", "pxb-pcie",
-    "pvpanic", "pvpanic-pci", "isa-debugcon", "smbios", "tpm-tis", "tpm-crb",
+    "i6300esb", "pvpanic", "pvpanic-pci", "isa-debugcon", "smbios", "tpm-tis", "tpm-crb",
 }
 FLAG_ONLY = {"-nographic", "-nodefaults", "-no-reboot", "-no-shutdown", "-no-hpet",
              "-no-acpi", "-enable-kvm", "-no-kvm", "-S", "-no-user-config", "-no-cheri"}
@@ -82,7 +83,7 @@ def classify_qemu_args(raw):
         # Expose only fixed category names, never arbitrary argument text.
         category = option.lstrip("-") if option in (VIRTUAL_OPTIONS | FLAG_ONLY |
             {"-audiodev", "-audio", "-drive", "-blockdev", "-object", "-chardev", "-serial",
-             "-parallel", "-readconfig", "-set", "-usbdevice"}) else "unrecognized-option"
+             "-parallel", "-readconfig", "-set", "-usbdevice", "-watchdog-action", "-vnc"}) else "unrecognized-option"
         result["unknown"].append(category)
 
     i = 0
@@ -158,6 +159,26 @@ def classify_qemu_args(raw):
                                                        "memory-backend-memfd", "iothread")
                         or HOST_REFERENCE.search(value)):
                     unresolved(option)
+            elif option == "-watchdog-action":
+                # Action of an emulated watchdog, not a physical device.
+                if value not in ("reset", "shutdown", "poweroff", "inject-nmi", "pause", "debug", "none"):
+                    unresolved(option)
+            elif option == "-set":
+                # A narrowly scoped SCSI inquiry identity override. Other
+                # arbitrary -set mutations may change backing/passthrough.
+                match = re.fullmatch(r"device\.scsi[0-9]+\.(?:vendor|product)=([^\r\n]+)", value)
+                if not match or len(match[1]) > 128 or HOST_REFERENCE.search(value):
+                    unresolved(option)
+            elif option == "-vnc":
+                # A simple TCP display listener is not hardware passthrough.
+                # Port conflicts are left to QEMU start validation; arbitrary
+                # chardev/FD/Unix-socket VNC arguments remain unresolved.
+                if value != "none":
+                    match = re.fullmatch(r"([^:]*):([0-9]{1,5})", value)
+                    if not match or int(match[2]) > 59635:
+                        unresolved(option)
+                    elif match[1] not in ("", "localhost"):
+                        ipaddress.IPv4Address(match[1])
             elif option in VIRTUAL_OPTIONS:
                 if HOST_REFERENCE.search(value):
                     unresolved(option)

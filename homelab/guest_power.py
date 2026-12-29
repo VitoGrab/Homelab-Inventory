@@ -17,7 +17,7 @@ import yaml
 GUEST_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*:[1-9][0-9]*$")
 GROUP_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 TERMINAL = {"retired", "archived", "merged", "replaced"}
-DEFAULTS = {"enabled": False, "max_age_days": 30, "boot_timeout": 180,
+DEFAULTS = {"enabled": False, "max_age_days": 30, "boot_timeout": 300,
             "shutdown_timeout": 120, "collection_timeout": 300, "probe_timeout": 300}
 OPTIONS = {"allow_start", "allow_interrupt", "max_age_days", "depends_on",
            "requires_running", "reviewed_resources"}

@@ -138,7 +138,7 @@ A WOL-supported physical host can be manually woken, collected and
 shut down using three explicit commands:
 
 ```bash
-../.venv/bin/python collect-inventory.py wake-host --host desktop01 --wait --wait-for service --timeout 180 &&
+../.venv/bin/python collect-inventory.py wake-host --host desktop01 --wait --wait-for service &&
 ../.venv/bin/python collect-inventory.py collect-windows --host desktop01 &&
 ../.venv/bin/python collect-inventory.py shutdown-host --host desktop01 --wait --timeout 180
 ```
@@ -159,4 +159,5 @@ Offline tests mock power commands, verify identity/policy rejection, weighted
 quorum, running guests/dependency protection and handling of interrupted
 connections, network deadlines and consecutive observations. A physical
 Proxmox wake/collection/shutdown cycle was confirmed by the operator.
-The updated Windows shutdown and network waits require live acceptance.
+The updated native Windows shutdown path was also confirmed by the operator
+without the force option.

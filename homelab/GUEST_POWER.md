@@ -13,7 +13,7 @@ top-level mapping. The values shown are the defaults.
 guest_power:
   enabled: false
   max_age_days: 30
-  boot_timeout: 180
+  boot_timeout: 300
   shutdown_timeout: 120
   collection_timeout: 300
   probe_timeout: 300
@@ -144,8 +144,10 @@ guest_power:
   unioned; an ambiguous allocation is not silently selected.
 - Extra QEMU `args:` are classified on the node rather than treated as
   automatically physical hardware. Known virtual devices (including dummy
-  audio, emulated HDA and standard machine/CPU/firmware options) do not create
-  an exclusive resource. Explicit `vfio-pci,host=...` and unambiguous
+  audio, emulated HDA, i6300esb watchdog, standard machine/CPU/firmware
+  options, restricted SCSI vendor/product identity overrides and simple VNC
+  display addresses) do not create a physical exclusive resource. VNC TCP
+  port conflicts are still subject to the actual QEMU start validation. Explicit `vfio-pci,host=...` and unambiguous
   `usb-host` references are resolved through the same live PCI/IOMMU/USB
   evidence as native PVE fields. Direct raw host-device paths, unknown
   device models/options, mediated GPU and unresolved USB selectors are
