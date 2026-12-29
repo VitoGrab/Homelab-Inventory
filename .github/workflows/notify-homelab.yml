@@ -1,0 +1,30 @@
+name: Notify Homelab of inventory tools update
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  notify:
+    if: github.repository == 'VitoGrab/Homelab-Inventory' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch downstream tools sync
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.HOMELAB_DISPATCH_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "::error::HOMELAB_DISPATCH_TOKEN is not configured."
+            exit 1
+          fi
+          gh api --method POST \
+            repos/VitoGrab/Homelab/actions/workflows/sync-tools.yml/dispatches \
+            -f ref=main
+          echo "Requested Homelab tools synchronization."
