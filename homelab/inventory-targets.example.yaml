@@ -20,6 +20,7 @@ targets:
     role: hypervisor
     platform: proxmox
     scope: lab-pve
+    # include_qemu_args: true  # raw qm config args; private reports only, may contain secrets
     # collect_config: false  # optional opt-out from collect-config
     # config_collection_timeout: 240
 

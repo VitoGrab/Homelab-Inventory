@@ -149,9 +149,12 @@ guest_power:
   `usb-host` references are resolved through the same live PCI/IOMMU/USB
   evidence as native PVE fields. Direct raw host-device paths, unknown
   device models/options, mediated GPU and unresolved USB selectors are
-  flagged by fixed categories. Raw arguments or private values never leave
-  the node; an opaque digest detects changes. The classifier is deliberately
-  allowlisted, not a general QEMU emulator.
+  flagged by fixed categories. The live power probe does not export raw
+  arguments; an opaque digest detects changes. The classifier is deliberately
+  allowlisted, not a general QEMU emulator. For separate, read-only host
+  inventory reports, operators may explicitly enable `include_qemu_args: true`
+  on Proxmox targets to inspect the configured argument string. Those private
+  reports are diagnostic evidence only and are not used to authorize power actions.
 - Mediated or alternative mappings, shared GPU nodes, SR-IOV allocation,
   raw/custom LXC device configuration and unresolved QEMU or USB allocation
   need operator review. Only after resolving an ambiguous guest's hardware

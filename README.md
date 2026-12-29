@@ -194,6 +194,18 @@ for scope, data minimization, recursive script roots and optional exact source a
 | Debian | Libvirt VM details where `virsh` is installed and accessible; otherwise treated as a host or guest OS |
 | Windows | Hyper-V VM CPU, dynamic memory parameters, autostart, virtual hard disk paths, and attached virtual switches |
 
+Proxmox extra QEMU arguments (`args:`) can include custom emulated devices,
+CPU overrides, firmware and physical passthrough. To retain the configured text
+in private host reports, set `include_qemu_args: true` on each Proxmox target
+(or pass `--include-qemu-args` to the standalone Linux collector). This is
+disabled by default because arbitrary QEMU arguments may embed secrets. The
+collector reads `qm config` for both running and stopped VMs; it does not
+execute or tokenize these arguments. The VM's `settings` list contains an
+`args` entry when configured and opted in. The virtualization section records
+`qemu_args_collection` as enabled or disabled, and each QEMU VM records
+`config_status`; a failed read is not evidence that no extra arguments exist.
+LXC and the remaining Proxmox configuration allowlists are unchanged.
+
 TrueNAS virtualization internals and APIs have changed between releases; queries may be unavailable or return empty lists. Virtualization discovery is best-effort. The Unraid LXC plugin can use a custom image directory. If its containers are missing, rerun with `--lxc-path /mnt/cache/lxc` (substitute the actual directory configured in the plugin).
 
 ## PCI and USB device discovery (version 1.3)
@@ -264,7 +276,7 @@ Some Linux command output is embedded as YAML literal blocks for compatibility w
 ## Privacy and reliability
 
 - Output files may expose private IP addresses, hostnames, mount paths, virtual disk paths, hardware inventory, and internal services. **Review reports before committing even to a private repository.**
-- Fields potentially containing passwords/keys, such as cloud-init passwords or full VM XML, are not exported. Config collection uses explicit allowlists; they are conservative but not a formal secret-scanning guarantee.
+- Cloud-init passwords and full VM XML are not exported. Config collection uses explicit allowlists; they are conservative but not a formal secret-scanning guarantee. Opted-in raw QEMU arguments are not redacted: review them for credentials and other sensitive values before committing private reports.
 - Linux reports are written with mode `0600`; Windows inherits destination directory ACLs.
 - The script needs enough permissions to query the hypervisor and Docker engine. Limited privileges produce partial results.
 - Run after major topology changes rather than on every package update. Store stable architectural decisions in Markdown and use YAML reports as evidence/snapshots.

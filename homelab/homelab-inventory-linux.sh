@@ -9,6 +9,7 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH
 OUT_DIR="."
 FULL_PACKAGES=false
 SKIP_DOCKER=false
+INCLUDE_QEMU_ARGS=false
 PARENT_HOST=""
 INSTANCE_ID=""
 LXC_PATH_OVERRIDE=""
@@ -17,11 +18,12 @@ while (($#)); do
         --out-dir) [[ $# -ge 2 ]] || { echo 'Missing --out-dir value' >&2; exit 2; }; OUT_DIR=$2; shift 2 ;;
         --full-packages) FULL_PACKAGES=true; shift ;;
         --no-docker) SKIP_DOCKER=true; shift ;;
+        --include-qemu-args) INCLUDE_QEMU_ARGS=true; shift ;;
         --parent-host) [[ $# -ge 2 ]] || { echo "Missing --parent-host value" >&2; exit 2; }; PARENT_HOST=$2; shift 2 ;;
         --instance-id) [[ $# -ge 2 ]] || { echo "Missing --instance-id value" >&2; exit 2; }; INSTANCE_ID=$2; shift 2 ;;
         --lxc-path) [[ $# -ge 2 ]] || { echo "Missing --lxc-path value" >&2; exit 2; }; LXC_PATH_OVERRIDE=$2; shift 2 ;;
         -h|--help)
-            echo 'Usage: bash inventory-linux.sh [--out-dir PATH] [--parent-host NAME] [--instance-id ID] [--lxc-path PATH] [--full-packages] [--no-docker]'
+            echo 'Usage: bash inventory-linux.sh [--out-dir PATH] [--parent-host NAME] [--instance-id ID] [--lxc-path PATH] [--full-packages] [--no-docker] [--include-qemu-args]'
             exit 0 ;;
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
@@ -290,7 +292,8 @@ write_docker() {
 
 
 # Collect configuration safely: only explicit allowlisted keys, never raw guest
-# configs, cloud-init payloads, passwords, or shell startup commands.
+# configs, cloud-init payloads, or shell startup commands. Raw extra QEMU
+# arguments are a separate explicit opt-in because they may contain secrets.
 write_config_items() {
     local content=${1-} kind=$2 indent=$3 line key value count=0
     local -a pairs=()
@@ -301,7 +304,11 @@ write_config_items() {
         key=$(printf '%s' "$key" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
         value=${value#"${value%%[![:space:]]*}"}
         if [[ "$kind" == qm ]]; then
-            [[ "$key" =~ ^(name|cores|sockets|cpu|memory|balloon|numa|onboot|ostype|bios|machine|agent|boot|bootdisk|scsihw|vga|net[0-9]+|scsi[0-9]+|virtio[0-9]+|sata[0-9]+|ide[0-9]+|efidisk[0-9]+|tpmstate[0-9]+|hostpci[0-9]+|usb[0-9]+|startup|hotplug|tags|protection)$ ]] || continue
+            if [[ "$key" == args ]]; then
+                [[ "$INCLUDE_QEMU_ARGS" == true ]] || continue
+            else
+                [[ "$key" =~ ^(name|cores|sockets|cpu|memory|balloon|numa|onboot|ostype|bios|machine|agent|boot|bootdisk|scsihw|vga|net[0-9]+|scsi[0-9]+|virtio[0-9]+|sata[0-9]+|ide[0-9]+|efidisk[0-9]+|tpmstate[0-9]+|hostpci[0-9]+|usb[0-9]+|startup|hotplug|tags|protection)$ ]] || continue
+            fi
         elif [[ "$kind" == pct ]]; then
             [[ "$key" =~ ^(arch|cores|cpulimit|cpuunits|features|hostname|memory|net[0-9]+|onboot|ostype|rootfs|mp[0-9]+|swap|unprivileged|startup|tags|protection|nameserver|searchdomain)$ ]] || continue
         else
@@ -559,8 +566,13 @@ write_virtualization() {
     echo 'virtualization:'
     if [[ "$platform" == proxmox ]]; then
         kv 2 provider proxmox
+        if [[ "$INCLUDE_QEMU_ARGS" == true ]]; then
+            kv 2 qemu_args_collection enabled
+        else
+            kv 2 qemu_args_collection disabled
+        fi
         write_proxmox_resource_mappings
-        local id config state
+        local id config state rc
         local vmids ctids
         vmids=$(qm list 2>/dev/null | awk 'NR>1 && $1 ~ /^[0-9]+$/ {print $1}' || true)
         if [[ -z "$vmids" ]]; then
@@ -572,7 +584,14 @@ write_virtualization() {
                 printf '    - id: '; yaml_string "$id"; printf '\n'
                 state=$(qm status "$id" 2>/dev/null || true)
                 kv 6 state "${state#status: }"
-                config=$(qm config "$id" 2>/dev/null || true)
+                config=$(qm config "$id" 2>/dev/null)
+                rc=$?
+                if ((rc == 0)); then
+                    kv 6 config_status ok
+                else
+                    kv 6 config_status "exit_$rc"
+                    config=""
+                fi
                 write_config_items "$config" qm 6
             done <<< "$vmids"
         fi

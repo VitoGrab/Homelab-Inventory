@@ -150,6 +150,9 @@ def atomic_report(path, raw):
 
 
 def collect(target, secrets, script, open_ssh, run, on_verified=None):
+    include_qemu_args = target.get("include_qemu_args", False)
+    if type(include_qemu_args) is not bool:
+        raise ValueError("include_qemu_args must be boolean")
     client = open_ssh(target, secrets)
     timeout = float(target.get("command_timeout", 30))
     report_timeout = float(target.get("collection_timeout", max(180, timeout)))
@@ -196,6 +199,8 @@ def collect(target, secrets, script, open_ssh, run, on_verified=None):
             args.append("--full-packages")
         if target.get("no_docker"):
             args.append("--no-docker")
+        if include_qemu_args:
+            args.append("--include-qemu-args")
         # No shell interpolation of configuration values; only one generated YAML.
         command = "set -eu; d=" + shlex.quote(remote) + "; trap 'rm -f -- \"$d\"/*.yaml' EXIT; " + shlex.join(args) + " >&2; set -- \"$d\"/*.yaml; [ \"$#\" -eq 1 ] && [ -f \"$1\" ]; cat -- \"$1\""
         rc, raw = run(client, prefix + "bash -c " + shlex.quote(command), report_timeout, password, max_output=MAX_REPORT)
