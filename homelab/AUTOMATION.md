@@ -4,7 +4,7 @@ The controller checks connectivity, authentication and privileges, discovers
 Proxmox, Unraid and TrueNAS guests, and updates verified inventory reports.
 Windows remote collection over WinRM is complete (Stage 7; live LAN and Tailnet collection validated).
 Ordinary collection and discovery do not start guests; Stage 7b adds a separate,
-opt-in Proxmox power workflow (deployment acceptance pending). Active scanning stays opt-in.
+opt-in Proxmox power workflow (accepted for manual use on tested nodes). Active scanning stays opt-in.
 
 ## Setup on inventory controller
 
@@ -40,7 +40,17 @@ connecting to hosts, run from this directory:
 ../.venv/bin/python collect-inventory.py --config inventory-targets.example.yaml list
 ```
 
-The `--config` and `--env` options precede the subcommand.
+Configuration automatically resolves from the installed `tools/` submodule
+to the parent deployment's `config/homelab/inventory-targets.yaml` when
+present, otherwise to `homelab/inventory-targets.yaml` in the standalone
+checkout. Override with `HOMELAB_INVENTORY_CONFIG` in the process environment
+or `--config` on the CLI. This default does not depend on the terminal's
+working directory or shell startup. An absolute environment override may be
+placed in the operator's shell startup configuration for other layouts.
+Set `env_file: .env` (or another relative/absolute path) in the chosen YAML;
+without it, `.env` beside that YAML is used. `--env` overrides that path, and
+process environment values still override the credential file. The
+`--config` and `--env` options precede the subcommand.
 
 ## SSH host verification
 
@@ -310,6 +320,13 @@ hosts capable of hosting child VMs/LXCs (and other supported workloads).
 A parent may itself be a guest on another hypervisor, or may reside at a
 deeper nesting level. Do not assume that a single discovery pass over
 physical hosts captures the entire deployment.
+
+An explicit boolean `collect_children: true` on a target (or its managed
+guest entry) opts that machine into future hierarchical traversal. Absence or
+`false` means do not descend automatically. Existing read-only discovery
+commands retain their behavior; the flag does not enable a start, shutdown or
+recursive operation in Stage 7b. Each child still requires its own policy and
+verified identity.
 
 - Use explicit `parent_guest` relationships and scoped stable identities;
   validate the containment graph, reject cycles and ambiguous ownership,
@@ -656,7 +673,7 @@ services, timers, driver binding, watchdogs or other host settings are changed.
 ../.venv/bin/python collect-inventory.py collect-config --host lab-pve:100
 ```
 
-Use the existing explicit `--config` and `--env` options before the subcommand.
+Use the automatically resolved deployment config and its `env_file`; explicit `--config` and `--env` overrides precede the subcommand.
 By default only eligible configured physical targets are contacted. A managed
 guest must already have a cached running observation and verified MAC
 configuration; no discovery, start, refresh or migration is initiated. Direct

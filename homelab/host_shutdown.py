@@ -8,6 +8,7 @@ import time
 import paramiko
 
 import guest_power
+import inventory_config
 import host_wake
 import host_wait
 import linux_collection
@@ -19,13 +20,14 @@ class UnverifiedShutdown(Exception):
 
 
 def enabled(config):
-    policy = config.get("host_shutdown", {})
-    if not isinstance(policy, dict) or set(policy) - {"enabled"}:
+    policy = inventory_config.power_section(config, "host_shutdown")
+    if not isinstance(policy, dict) or set(policy) - {"enabled", "timeout"}:
         raise ValueError("Invalid host_shutdown policy")
     if type(policy.get("enabled", False)) is not bool:
-        raise ValueError("host_shutdown.enabled must be boolean")
+        raise ValueError("power.host_shutdown_enabled must be boolean")
+    host_wait.timeout_value(policy.get("timeout"), 180)
     if not policy.get("enabled", False):
-        raise ValueError("host_shutdown.enabled is false; no shutdown permitted")
+        raise ValueError("power.host_shutdown_enabled is false; no shutdown permitted")
 
 
 def physical_target(config, targets, name, via, registry, archive):
@@ -50,7 +52,8 @@ def physical_target(config, targets, name, via, registry, archive):
     expected = target.get("expected_hostname") or target["name"]
     prevent_controller_shutdown(expected)
     target = {**target, "key": key, "expected_hostname": expected,
-              "shutdown_timeout": host_wait.timeout_value(policy.get("timeout"), 180)}
+              "shutdown_timeout": host_wait.timeout_value(policy.get("timeout"),
+                  host_wait.timeout_value(inventory_config.power_section(config, "host_shutdown").get("timeout"), 180))}
     # Reuse the explicitly verified wired MAC when a WOL policy exists.
     if "wake" in target:
         wake = target["wake"]

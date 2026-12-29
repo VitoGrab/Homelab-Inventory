@@ -129,15 +129,30 @@ is not evidence of Tailnet connectivity.
 For a self-signed certificate, copy the reported `PUBLIC_PEM` file (named
 `COMPUTERNAME-winrm.pem`) through a trusted channel to the controller,
 compare its SHA-256 with the value reported on the Windows console, and
-configure `winrm.ca_cert` on the target. For example:
+store it in the configured shared certificate directory. For example:
 
 ```bash
 sha256sum WIN11VM-winrm.pem
 ```
 
-PEM is already the correct format; no conversion is required. The
-`ca_cert` path is relative to the inventory YAML, or absolute. For an
-existing CA-issued certificate, trust the issuing CA instead. If TLS
+PEM is already the correct format; no conversion is required. Configure
+the shared directory once in inventory-targets.yaml:
+
+```yaml
+winrm:
+  scheme: https
+  certs_dir: certs
+```
+
+The collector selects `<expected_hostname>-winrm.pem` from that directory
+relative to the inventory YAML. Case-only filename differences are accepted
+only if the match is unique. The expected Windows hostname is independent of
+the connection address and report filename. Missing configured certificates
+fail authentication setup; validation is never disabled. For a CA-issued
+certificate using system trust, set `winrm: {ca_cert: null}` on that target;
+an explicit per-target `ca_cert` path can still override the directory for
+a nonstandard CA or legacy configuration. For an existing CA-issued
+certificate, trust the issuing CA instead. If TLS
 rejects the verified self-signed certificate, use a CA-issued certificate
 rather than disabling validation. The setup and self-signed trust procedure
 have been exercised in the LAN pilot.
@@ -173,44 +188,41 @@ run `winrm-check` from the controller next.
 
 ## Configure accounts
 
-Keep secrets in the existing gitignored `homelab/.env` (mode 0600) on
-the controller, or its environment. Do not commit credentials.
-Use separate prefixes for accounts and hosts when appropriate.
+Keep secrets in the gitignored credentials file selected by `env_file`
+(default `.env` beside inventory-targets.yaml, mode 0600), or its process
+environment. Do not commit credentials. Use the exact Windows-qualified
+username in the credentials file; no separate account-type setting is needed.
 
-Local account (the collector expands the short username to HOST\\user):
+Local account:
 
 ```yaml
 credentials: WINDOWS
-winrm:
-  scheme: https
-  account: local
-  ca_cert: winrm-host.pem
 ```
 
 ```dotenv
-WINDOWS_USERNAME=inventory
+WINDOWS_USERNAME=HOST\inventory
 WINDOWS_PASSWORD=
 ```
 
-For an explicitly qualified local or AD account, use `account: explicit`
-(the default), with the exact username in the credentials file, e.g.
-`HOST\inventory` or `DOMAIN\user`. NTLM must be permitted by the
+Domain accounts can use `DOMAIN\user`. NTLM must be permitted by the
 host/domain policy. Kerberos-only environments are not implemented yet.
 
-Personal Microsoft account (validated in the LAN pilot; account-specific limitations apply):
+Personal Microsoft account (validated in the LAN pilot; account-specific
+limitations apply):
 
 ```yaml
 credentials: WINDOWS_MSA
-winrm:
-  scheme: https
-  account: microsoft
-  ca_cert: winrm-host.pem
 ```
 
 ```dotenv
-WINDOWS_MSA_USERNAME=user@example.com
+WINDOWS_MSA_USERNAME=MicrosoftAccount\user@example.com
 WINDOWS_MSA_PASSWORD=
 ```
+
+The legacy per-target `winrm.account` setting remains supported for older
+configurations that supplied unqualified usernames. When migrating, put
+the fully qualified username in the credentials file before removing that
+setting. Existing fully qualified usernames require no modification.
 
 The client tries `MicrosoftAccount\user@example.com` using NTLM and the
 actual account password, not a device PIN, Windows Hello biometric or
@@ -222,7 +234,8 @@ prefer a dedicated, unique local inventory account for unattended use.
 An Entra ID account is not a personal Microsoft account.
 
 For local-account transport testing only, the explicit configuration
-`winrm: {scheme: http, account: local}` selects 5985 and mandatory NTLM
+`winrm: {scheme: http}` with an explicitly qualified local username selects
+5985 and mandatory NTLM
 message encryption. Do not use shared cloud-account passwords for that test.
 
 If access is denied after authentication, inspect the endpoint's session
@@ -240,8 +253,8 @@ From the tooling checkout root (adjust paths for your private deployment):
 
 ```bash
 .venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python homelab/collect-inventory.py --config /path/to/inventory-targets.yaml winrm-check --host desktop01
-.venv/bin/python homelab/collect-inventory.py --config /path/to/inventory-targets.yaml collect-windows --host desktop01
+.venv/bin/python homelab/collect-inventory.py winrm-check --host desktop01
+.venv/bin/python homelab/collect-inventory.py collect-windows --host desktop01
 ```
 
 The same commands accept scoped guest identifiers (e.g. `lab-pve:102`).

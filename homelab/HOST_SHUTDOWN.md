@@ -12,8 +12,9 @@ The example uses fictional devices. The global policy defaults to false;
 direct physical targets must additionally opt in individually.
 
 ```yaml
-host_shutdown:
-  enabled: false
+power:
+  host_shutdown_enabled: false
+  host_shutdown_timeout: 180
 
 targets:
   desktop01:
@@ -34,7 +35,7 @@ eligible, and `power.allow_interrupt: false` forbids manual shutdown as
 well. A host-only guest needs explicit `power.allow_interrupt: true` for
 a hypervisor shutdown. Existing declared dependencies are checked;
 running or unobserved dependents prevent shutdown. No dependent is
-automatically stopped. The separate `guest_power.enabled` flag controls
+automatically stopped. The separate `power.guest_refresh_enabled` flag controls
 temporary guest refresh, not this explicit independent command.
 
 The command takes the same local collection lock as guest refresh and
@@ -106,7 +107,8 @@ operator review (storage, network, other clients, and shared services).
 ../.venv/bin/python collect-inventory.py shutdown-host --host desktop01 --force --wait --timeout 120
 ```
 
-The default network verification deadline is 180 seconds (per-target
+The default network verification deadline is 180 seconds (global
+`power.host_shutdown_timeout`, per-target
 `shutdown.timeout`, overridable by `--timeout`, 1–600 seconds). Before
 dispatch, the controller must establish positive reachability on the
 configured address via ICMP or the SSH/WinRM TCP service. It pins the

@@ -30,12 +30,32 @@ class WindowsError(Exception):
         super().__init__(detail)
 
 
-def normalized_target(target, config_path, explicit_port=None):
+def host_certificate(directory, hostname, config_path):
+    if not isinstance(directory, str) or not directory.strip():
+        raise ValueError("Invalid WinRM certs_dir")
+    if not hostname:
+        raise ValueError("WinRM certs_dir requires an expected hostname; configure expected_hostname")
+    folder = (Path(config_path).parent / Path(directory).expanduser()).resolve()
+    name = hostname + "-winrm.pem"
+    # Preserve the exact existing spelling; reject ambiguous case variants.
+    matches = ([p for p in folder.iterdir() if p.name.casefold() == name.casefold()]
+               if folder.is_dir() else [])
+    if len(matches) > 1:
+        raise ValueError("Ambiguous WinRM host certificate filename")
+    return str(matches[0] if matches else folder / name)
+
+
+def normalized_target(target, config_path, explicit_port=None, global_options=None):
     target = dict(target)
     options = target.get("winrm", {})
+    shared = {} if global_options is None else global_options
+    if not isinstance(shared, dict) or set(shared) - {"scheme", "certs_dir"}:
+        raise ValueError("Invalid global winrm options")
     if not isinstance(options, dict) or set(options) - {"scheme", "port", "account", "ca_cert"}:
         raise ValueError("Invalid winrm options")
-    scheme = options.get("scheme", "https")
+    if "certs_dir" in shared and (not isinstance(shared["certs_dir"], str) or not shared["certs_dir"].strip()):
+        raise ValueError("Invalid WinRM certs_dir")
+    scheme = options.get("scheme", shared.get("scheme", "https"))
     account = options.get("account", "explicit")
     if scheme not in ("https", "http") or account not in ("explicit", "local", "microsoft"):
         raise ValueError("Invalid WinRM scheme or account")
@@ -44,11 +64,6 @@ def normalized_target(target, config_path, explicit_port=None):
     port = options.get("port", explicit_port if explicit_port is not None else (5986 if scheme == "https" else 5985))
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("Invalid WinRM port")
-    cert = options.get("ca_cert")
-    if cert is not None:
-        if scheme != "https" or not isinstance(cert, str) or not cert.strip():
-            raise ValueError("Invalid WinRM CA certificate path")
-        cert = str((Path(config_path).parent / cert).resolve())
     address = target["address"]
     if not isinstance(address, str) or not address:
         raise ValueError("Invalid WinRM target address")
@@ -57,6 +72,13 @@ def normalized_target(target, config_path, explicit_port=None):
     except ValueError:
         if not linux_collection.SAFE.fullmatch(address):
             raise ValueError("Invalid WinRM target address")
+    cert = options.get("ca_cert")
+    if cert is not None:
+        if scheme != "https" or not isinstance(cert, str) or not cert.strip():
+            raise ValueError("Invalid WinRM CA certificate path")
+        cert = str((Path(config_path).parent / Path(cert).expanduser()).resolve())
+    elif "ca_cert" not in options and scheme == "https" and "certs_dir" in shared:
+        cert = host_certificate(shared["certs_dir"], expected_hostname(target), config_path)
     target.update(port=port, winrm={"scheme": scheme, "port": port, "account": account, "ca_cert": cert},
                   platform="windows")
     if target.get("escalation", "none") != "none":
@@ -72,7 +94,7 @@ def normalized_target(target, config_path, explicit_port=None):
 def expected_hostname(target):
     value = target.get("expected_hostname")
     if value is None:
-        if not target["key"].startswith("guest:"):
+        if not target.get("key", "").startswith("guest:"):
             value = target["name"]
         else:
             addr = target["address"]
@@ -94,6 +116,8 @@ def connection_options(target, secrets):
     if not isinstance(username, str) or not isinstance(password, str) or any(c in username + password for c in "\r\n\x00"):
         raise WindowsError("CONFIG_ERROR", "Invalid WinRM credentials format")
     options = target["winrm"]
+    # New configurations use the exact qualified username stored with the
+    # credentials. Retain the old YAML account mode only for compatibility.
     account = options["account"]
     if account == "microsoft":
         if username.casefold().startswith("microsoftaccount\\"):
@@ -310,7 +334,7 @@ def select_plans(config, targets, hv, registry, config_path, selector=None, sinc
         nested = next((t for t in targets.values() if t.get("parent_guest") == key), None)
         target["credentials"] = override.get("credentials", (nested or {}).get("credentials", "WINDOWS"))
         port = override.get("port", (nested or {}).get("port") if nested else None)
-        result.append(normalized_target(target, config_path, port))
+        result.append(normalized_target(target, config_path, port, config.get("winrm", {})))
     return result
 
 

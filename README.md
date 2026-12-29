@@ -1,6 +1,6 @@
 # Homelab Inventory
 
-Read-only inventory scripts for **Unraid**, **TrueNAS SCALE**, **Proxmox VE**, **Debian**, and **Windows 10/11/Server**. Reports use YAML and are intended as inputs to a stable, human-maintained architecture knowledge base.
+Inventory collection and explicitly opted-in power management for **Unraid**, **TrueNAS SCALE**, **Proxmox VE**, **Debian**, and **Windows 10/11/Server**. Reports use YAML and are intended as inputs to a stable, human-maintained architecture knowledge base.
 
 ## Shared Python environment
 
@@ -51,7 +51,7 @@ Confirm with `python -c "import sys; print(sys.executable)"` and
 - [Infrastructure targets](homelab/inventory-targets.example.yaml):
   a small Proxmox-based lab, NAS, Linux server, router and Windows
   collection. All example targets and active network scans are disabled.
-- [SSH credentials](homelab/.env.example): shared template with empty passwords.
+- [SSH and WinRM credentials](homelab/.env.example): shared template with empty passwords.
 - [Kept targets](kept/kept-targets.example.yaml): local or remote database
   collection, with separate reports for drives, RAM, spare components,
   networking equipment, and cables/adapters.
@@ -73,22 +73,63 @@ python3 -m venv tools/.venv
 tools/.venv/bin/python -m pip install -r tools/requirements.txt
 ```
 
-Keep your real configurations outside the submodule, for example in
-`config/homelab/` and `config/kept/`. Set output paths relative to their
-respective configuration files, and use an explicit credentials path for
-remote infrastructure collection:
+Keep real configurations outside the submodule in `config/homelab/` and
+`config/kept/`. The infrastructure CLI automatically finds
+`config/homelab/inventory-targets.yaml` relative to the installed `tools/`
+submodule (not the process working directory). It uses `env_file: .env`
+in that YAML to locate credentials relative to the config. No shell
+variable, activation hook or per-command path is required for this layout.
 
 ```bash
-tools/.venv/bin/python tools/homelab/collect-inventory.py --config config/homelab/inventory-targets.yaml --env config/homelab/.env list
+tools/.venv/bin/python tools/homelab/collect-inventory.py list
+tools/.venv/bin/python tools/homelab/collect-inventory.py collect-linux --host pve01
+tools/.venv/bin/python tools/homelab/collect-inventory.py refresh-guests --node pve01
 tools/.venv/bin/python tools/kept/kept-export.py --config config/kept/kept-targets.yaml
 ```
 
-Do not commit passwords or runtime state. The infrastructure collector
-currently stores its SQLite state under `homelab/state/` inside the tooling
-checkout; preserve that directory when migrating an existing installation.
-The submodule pins a specific tools commit. To update deliberately, run
-`git submodule update --remote tools`, test the new version, then commit the
-updated submodule pointer in the parent repository.
+For another layout, set `HOMELAB_INVENTORY_CONFIG` to an absolute path
+(e.g. in your shell startup file), or pass an explicit `--config`. Config
+selection is CLI > environment > conventional parent deployment > standalone
+`homelab/inventory-targets.yaml`. Credentials selection is `--env` >
+`env_file` > `.env` next to the selected YAML; environment variables still
+override the contents of the credentials file. Explicit CLI options precede
+the subcommand. Credential files must be mode 0600 or stricter.
+
+Shared configuration example:
+
+```yaml
+env_file: .env
+winrm:
+  scheme: https
+  certs_dir: certs
+power:
+  guest_refresh_enabled: false
+  host_wake_enabled: false
+  host_shutdown_enabled: false
+  max_age_days: 30
+```
+
+WinRM uses the verified hostname's `<hostname>-winrm.pem` from the directory
+(relative to the config), with TLS validation intact. Store the exact qualified Windows login in
+`.env` (e.g. `HOST\inventory` or `MicrosoftAccount\user@example.test`);
+no account type setting is necessary.
+See [Windows setup](homelab/WINDOWS.md), [power policy](homelab/GUEST_POWER.md)
+and [complete automation configuration](homelab/AUTOMATION.md).
+
+The controller stores SQLite state and recovery journals in
+`homelab/state/` inside the tooling checkout; preserve that gitignored
+directory when migrating an installation. Never commit credentials or runtime
+state. The deployment's sync workflow can advance the submodule gitlink after
+upstream `main` changes; update an already synchronized deployment with:
+
+```bash
+git pull --ff-only
+git submodule update --init
+```
+
+Do not routinely check out feature branches or manually rewrite the pin.
+For deployments without a sync workflow, deliberately review and commit
+the updated gitlink.
 
 ## Files
 
@@ -175,7 +216,7 @@ configuration and verified SSH credentials. It does not replace the ordinary
 hardware/service/guest inventory or change the device registry.
 
 ```bash
-tools/.venv/bin/python tools/homelab/collect-inventory.py --config config/homelab/inventory-targets.yaml --env config/homelab/.env collect-config --host pve01
+tools/.venv/bin/python tools/homelab/collect-inventory.py collect-config --host pve01
 ```
 
 Without a host selector, it collects eligible configured Debian, Proxmox VE and

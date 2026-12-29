@@ -6,6 +6,8 @@ import re
 import shlex
 import socket
 
+import inventory_config
+
 MAC = re.compile(r"^(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$")
 IFACE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,62}$")
 
@@ -26,12 +28,12 @@ def settings(config, targets, name):
     target = targets[name]
     if target.get("enabled") is not True or target.get("parent_guest"):
         raise ValueError("Wake target must be an enabled direct physical host")
-    global_settings = config.get("host_wake", {})
+    global_settings = inventory_config.power_section(config, "host_wake")
     if not isinstance(global_settings, dict) or set(global_settings) - {"enabled", "timeout"}:
         raise ValueError("Invalid host_wake configuration")
     opt_in = global_settings.get("enabled", False)
     if type(opt_in) is not bool:
-        raise ValueError("host_wake.enabled must be boolean")
+        raise ValueError("power.host_wake_enabled must be boolean")
     wake = target.get("wake")
     if not isinstance(wake, dict) or set(wake) - {"method", "enabled", "mac", "broadcast", "relay", "interface", "port", "timeout"}:
         raise ValueError("Missing or invalid explicit host wake policy")
@@ -59,7 +61,7 @@ def settings(config, targets, name):
     port = wake.get("port", 9)
     global_timeout = global_settings.get("timeout", 300)
     if type(global_timeout) not in (int, float) or not math.isfinite(global_timeout) or not 1 <= global_timeout <= 600:
-        raise ValueError("host_wake.timeout must be 1–600 seconds")
+        raise ValueError("power.host_wake_timeout must be 1–600 seconds")
     timeout = wake.get("timeout", global_timeout)
     if type(port) is not int or port not in (7, 9):
         raise ValueError("Wake UDP port must be 7 or 9")

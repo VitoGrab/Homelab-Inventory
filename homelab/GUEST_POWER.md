@@ -7,17 +7,27 @@ power-read-only even when the new policy is enabled. No scheduler is installed.
 ## Configure and preview
 
 In the **private deployment** inventory-targets.yaml, add the following
-top-level mapping. The values shown are the defaults.
+top-level mapping. The values shown are the defaults. The three
+authorization gates remain independent; `max_age_days` is the shared
+freshness threshold for future orchestration of powered-off devices.
+Currently only automatic guest refresh uses that threshold; manual
+physical wake/shutdown never acquire automatic scheduling behavior.
+Legacy `guest_power`, `host_wake` and `host_shutdown` sections are still
+accepted, but must not be mixed with the new top-level `power` mapping.
 
 ```yaml
-guest_power:
-  enabled: false
+power:
+  guest_refresh_enabled: false
+  host_wake_enabled: false
+  host_shutdown_enabled: false
   max_age_days: 30
-  boot_timeout: 300
-  shutdown_timeout: 120
-  collection_timeout: 300
-  probe_timeout: 300
-  exclusive_groups: {}
+  guest_boot_timeout: 300
+  guest_shutdown_timeout: 120
+  guest_collection_timeout: 300
+  guest_probe_timeout: 300
+  host_wake_timeout: 300
+  host_shutdown_timeout: 180
+  guest_exclusive_groups: {}
 ```
 
 From the tooling checkout's `homelab/` directory, using the existing
@@ -30,7 +40,7 @@ From the tooling checkout's `homelab/` directory, using the existing
 ../.venv/bin/python collect-inventory.py refresh-guests --host lab-pve:101 --no-interruptions
 ```
 
-Preview is read-only with respect to guests (even with enabled: false), and
+Preview is read-only with respect to guests (even with guest_refresh_enabled: false), and
 shows scoped identities, owning nodes, resource evidence, dependencies,
 ordered starts, interruptions, collection, and restorations. Blocked guests
 are reported separately; a nonzero exit indicates at least one blocked or
@@ -59,7 +69,7 @@ guest blocks the affected plan; cross-scope declarations require full-scope
 mode. No remote/offline guest is assumed stopped or woken. The journal
 retains the node limit for recovery. This is not a quorum override.
 
-After reviewing the plan and testing the deployment, set `enabled: true`
+After reviewing the plan and testing the deployment, set `power.guest_refresh_enabled: true`
 and explicitly request execution. For a test of a guest with a still-fresh
 report, add `--include-fresh` together with one exact `--host`. This overrides
 only freshness, not authorization, node or resource constraints.
@@ -106,9 +116,9 @@ guests:
     power:
       allow_interrupt: false
 
-guest_power:
-  enabled: false
-  exclusive_groups:
+power:
+  guest_refresh_enabled: false
+  guest_exclusive_groups:
     shared_gpu: [lab-pve:101, lab-pve:102, lab-pve:200]
 ```
 

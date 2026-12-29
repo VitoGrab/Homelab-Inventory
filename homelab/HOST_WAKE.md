@@ -11,9 +11,9 @@ Set an explicit wake policy on an existing, enabled direct physical
 target. OS transport and OS credentials are not required to send WOL. The example uses fictional network parameters.
 
 ```yaml
-host_wake:
-  enabled: false
-  timeout: 300  # default post-wake readiness deadline
+power:
+  host_wake_enabled: false
+  host_wake_timeout: 300  # default post-wake readiness deadline
 
 targets:
   desktop01:
@@ -49,7 +49,7 @@ The controller can reach a LAN relay via its configured working SSH route.
 
 ## Explicit wake
 
-After the operator opts in by setting `host_wake.enabled: true`, run:
+After the operator opts in by setting `power.host_wake_enabled: true`, run:
 
 ```bash
 ../.venv/bin/python collect-inventory.py wake-host --host desktop01
@@ -70,7 +70,7 @@ Optionally wait for the host to answer over the network **after** sending:
 ```
 
 The wait prints progress, uses a monotonic deadline (default 300 seconds,
-configured by `host_wake.timeout`, overridden by per-target `wake.timeout`
+configured by `power.host_wake_timeout`, overridden by per-target `wake.timeout`
 and finally `--timeout`; 1–600 seconds), and never
 requires OS credentials by default. Choose the evidence explicitly if
 needed:

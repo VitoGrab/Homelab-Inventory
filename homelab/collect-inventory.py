@@ -28,6 +28,7 @@ import tailscale_collection
 import tailscale_registry
 import sqlite3
 import guest_power
+import inventory_config
 import host_wake
 import host_wait
 import host_shutdown
@@ -43,6 +44,14 @@ def load_config(path):
     if not isinstance(data, dict) or not isinstance(data.get("targets"), dict):
         raise ValueError("Expected a targets mapping")
     defaults = data.get("defaults", {})
+    # Reject ambiguous old/new policy layouts before any target operation.
+    inventory_config.power_section(data, "guest_power")
+    guests = data.get("guests", {})
+    if not isinstance(guests, dict):
+        raise ValueError("Expected a guests mapping")
+    for key, guest in guests.items():
+        if isinstance(guest, dict) and type(guest.get("collect_children", False)) is not bool:
+            raise ValueError(f"{key}: collect_children must be boolean")
     targets = {}
     for name, overrides in data["targets"].items():
         target = {**defaults, **overrides}
@@ -52,7 +61,7 @@ def load_config(path):
         target.setdefault("enabled", True)
         if target["transport"] == "winrm":
             target["credentials"] = overrides.get("credentials", "WINDOWS")
-            target = windows_collection.normalized_target(target, path, overrides.get("port"))
+            target = windows_collection.normalized_target(target, path, overrides.get("port"), data.get("winrm", {}))
         if not isinstance(target["address"], str) or not target["address"].strip():
             raise ValueError(f"{name}: invalid address")
         if not re.fullmatch(r"[A-Z][A-Z0-9_]*", target["credentials"]):
@@ -64,6 +73,8 @@ def load_config(path):
         for key in ("connect_timeout", "command_timeout"):
             if float(target[key]) <= 0:
                 raise ValueError(f"{name}: invalid {key}")
+        if type(target.get("collect_children", False)) is not bool:
+            raise ValueError(f"{name}: collect_children must be boolean")
         if type(target.get("external", False)) is not bool:
             raise ValueError(f"{name}: external must be boolean")
         if target.get("external"):
@@ -950,7 +961,7 @@ def power_guest_target(key, guest, config, targets, registry, config_path, setti
         nested = next((t for t in targets.values() if t.get("parent_guest") == key), None)
         target["credentials"] = override.get("credentials", (nested or {}).get("credentials", "WINDOWS"))
         port = override.get("port", (nested or {}).get("port") if nested else None)
-        target = windows_collection.normalized_target(target, config_path, port)
+        target = windows_collection.normalized_target(target, config_path, port, config.get("winrm", {}))
         windows_collection.connection_options(target, secrets)
     else:
         if target.get("collector", "linux") not in ("linux", "haos"):
@@ -1020,7 +1031,7 @@ def refresh_guests(args, targets, secrets):
     config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     settings, policies, groups, dependencies = guest_power.topology(config)
     if args.apply and not settings["enabled"] and not args.acknowledge:
-        raise ValueError("guest_power.enabled is false; no power mutations permitted")
+        raise ValueError("power.guest_refresh_enabled is false; no power mutations permitted")
     if args.host and not guest_power.GUEST_ID.fullmatch(args.host):
         raise ValueError("Use exact scoped Proxmox guest ID (<scope>:<VMID>)")
     node_limit = getattr(args, "node", None)
@@ -1277,7 +1288,7 @@ def wake_host(args, targets, secrets):
     config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     plan = host_wake.settings(config, targets, args.host)
     if not plan["enabled"]:
-        raise ValueError("host_wake.enabled or target wake policy is disabled")
+        raise ValueError("power.host_wake_enabled or target wake policy is disabled")
     target = targets[args.host]
     mode = getattr(args, "wait_for", None) or "network"
     wait = getattr(args, "wait", False)
@@ -1561,7 +1572,7 @@ def collect_tailscale(args):
     def remote(source, command):
         nonlocal secrets
         if secrets is None:
-            secrets = read_secrets(args.env)
+            secrets = read_secrets(inventory_config.env_path(args.env, args.config))
         client = None
         try:
             client = open_discovery_ssh(source, secrets)
@@ -1624,8 +1635,8 @@ def tailscale_registry_command(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=BASE / "inventory-targets.yaml")
-    parser.add_argument("--env", type=Path, default=BASE / ".env")
+    parser.add_argument("--config", type=Path, help="Override HOMELAB_INVENTORY_CONFIG and automatic deployment lookup")
+    parser.add_argument("--env", type=Path, help="Override config env_file (default: .env adjacent to config)")
     sub = parser.add_subparsers(dest="action", required=True)
     for action in ("check", "list", "discover", "router-check", "router-discover"):
         sub.add_parser(action).add_argument("--host")
@@ -1702,6 +1713,7 @@ def main():
             command.add_argument("--replace", action="store_true")
         command.add_argument("--apply", action="store_true")
     args = parser.parse_args()
+    args.config = inventory_config.config_path(args.config, BASE)
     if args.action.startswith("registry-tailscale-"):
         try:
             return tailscale_registry_command(args)
@@ -1757,7 +1769,7 @@ def main():
             for name, target in targets.items():
                 print(f"{name}: {target['address']}:{target['port']} ({target['role']})")
             return 0
-        secrets = read_secrets(args.env)
+        secrets = read_secrets(inventory_config.env_path(args.env, args.config))
     except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError, sqlite3.Error):
         print("Invalid configuration or credentials file permissions", file=sys.stderr)
         return 2

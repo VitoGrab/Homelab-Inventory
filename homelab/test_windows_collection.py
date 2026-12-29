@@ -75,6 +75,38 @@ class WindowsTests(unittest.TestCase):
         with self.assertRaises(win.WindowsError):
             win.connection_options(t, {})
 
+    def test_global_cert_dir_with_case_insensitive_hostname_and_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            certs = root / "certs"
+            certs.mkdir()
+            ca = certs / "win11vm-winrm.pem"
+            ca.touch()
+            base = target()
+            # Supply raw target options (no persisted normalized ca_cert).
+            base.pop("winrm")
+            normalized = win.normalized_target(base, root / "config.yaml",
+                                               global_options={"scheme": "https", "certs_dir": "certs"})
+            self.assertEqual(normalized["winrm"]["ca_cert"], str(ca))
+            base["winrm"] = {"ca_cert": None}
+            self.assertIsNone(win.normalized_target(base, root / "config.yaml",
+                global_options={"certs_dir": "certs"})["winrm"]["ca_cert"])
+            base.pop("winrm")
+            (certs / "WIN11VM-winrm.pem").touch()
+            with self.assertRaisesRegex(ValueError, "Ambiguous"):
+                win.normalized_target(base, root / "config.yaml", global_options={"certs_dir": "certs"})
+
+    def test_explicit_qualified_account_is_passed_unchanged(self):
+        for username in ("MicrosoftAccount\\example@example.test", "WIN11VM\\localuser",
+                         "DOMAIN\\domainuser"):
+            with self.subTest(username=username):
+                secrets = {"WINDOWS_USERNAME": username, "WINDOWS_PASSWORD": "fake"}
+                self.assertEqual(win.connection_options(target(), secrets)["username"], username)
+        with self.assertRaisesRegex(win.WindowsError, "restricted to local accounts"):
+            win.connection_options(target(winrm={"scheme": "http"}),
+                                   {"WINDOWS_USERNAME": "MicrosoftAccount\\example@example.test",
+                                    "WINDOWS_PASSWORD": "fake"})
+
     def test_identity_errors(self):
         for raw, status in ((identity(administrator=False), "PRIVILEGE_ERROR"),
                             (identity(mac="01:02:03:04:05:06"), "IDENTITY_ERROR"),

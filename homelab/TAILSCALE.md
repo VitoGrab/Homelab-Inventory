@@ -43,7 +43,7 @@ SSH options are `address`, `credentials`, `port` (22) and `connect_timeout`
 (5 seconds). A source may override the collection timeout and expected
 MagicDNS suffix. An optional global suffix guard is inherited by sources.
 SSH uses the same verified known_hosts and password credential prefixes as
-the infrastructure collector, with the existing `--env` option. Local
+the infrastructure collector, with the configured `env_file` (or explicit `--env` override). Local
 sources never load SSH credentials. No sudo escalation is implemented.
 Docker access must already be authorized, and the container must be running.
 Commands are limited to `tailscale status --json` or
@@ -52,11 +52,11 @@ Commands are limited to `tailscale status --json` or
 From a parent checkout with the tools submodule:
 
 ```bash
-tools/.venv/bin/python tools/homelab/collect-inventory.py --config config/homelab/inventory-targets.yaml --env config/homelab/.env collect-tailscale
+tools/.venv/bin/python tools/homelab/collect-inventory.py collect-tailscale
 ```
 
 For a standalone checkout, use `.venv/bin/python homelab/collect-inventory.py`
-and your own config and env paths.
+and the local config or explicit config override.
 
 ## Output and identity
 

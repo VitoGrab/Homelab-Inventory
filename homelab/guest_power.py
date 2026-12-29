@@ -13,6 +13,7 @@ import tempfile
 import time
 
 import yaml
+import inventory_config
 
 GUEST_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*:[1-9][0-9]*$")
 GROUP_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -53,12 +54,12 @@ def ids(value, name):
 
 
 def topology(config):
-    raw = config.get("guest_power", {})
+    raw = inventory_config.power_section(config, "guest_power")
     if not isinstance(raw, dict) or set(raw) - (set(DEFAULTS) | {"exclusive_groups"}):
-        raise ValueError("Invalid guest_power settings")
+        raise ValueError("Invalid guest refresh power settings")
     settings = {**DEFAULTS, **raw}
     if type(settings["enabled"]) is not bool:
-        raise ValueError("guest_power.enabled must be boolean")
+        raise ValueError("power.guest_refresh_enabled must be boolean")
     for option in set(DEFAULTS) - {"enabled"}:
         number(settings[option], option)
     if any(settings[k] < 1 for k in ("boot_timeout", "shutdown_timeout", "collection_timeout", "probe_timeout")):
