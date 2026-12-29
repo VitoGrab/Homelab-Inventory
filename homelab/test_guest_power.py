@@ -356,9 +356,61 @@ class AdapterTests(unittest.TestCase):
         adapter.command = Mock(side_effect=[(0, json.dumps(first)), (0, json.dumps(second))])
         with self.assertRaisesRegex(ValueError, "placement changed"):
             adapter.snapshot()
-        adapter.targets.pop("pve-b")
-        adapter.command = Mock(return_value=(0, json.dumps(first)))
-        with self.assertRaisesRegex(ValueError, "incomplete or offline"):
+        incomplete = pve.ProxmoxPower({"pve-a": targets["pve-a"]}, {}, Mock(), Mock())
+        incomplete.command = Mock(return_value=(0, json.dumps(first)))
+        with self.assertRaisesRegex(ValueError, "incomplete cluster membership"):
+            incomplete.snapshot()
+
+    def test_scope_keeps_working_with_offline_peer_and_unreachable_first_seed(self):
+        import paramiko
+        targets = {node: {"platform": "proxmox", "enabled": True, "transport": "ssh", "scope": "lab"}
+                   for node in ("pve-a", "pve-b", "pve-c")}
+        adapter = pve.ProxmoxPower(targets, {}, Mock(), Mock())
+        data = {"node": "pve-b", "quorate": True,
+                "nodes": [{"node": "pve-a", "status": "offline"}, {"node": "pve-b", "status": "online"},
+                          {"node": "pve-c", "status": "offline"}],
+                "placements": [{"vmid": 100, "node": "pve-b", "kind": "qemu"},
+                               {"vmid": 101, "node": "pve-a", "kind": "qemu"},
+                               {"vmid": 102, "node": "pve-c", "kind": "lxc"}],
+                "ha": [], "maps": {"pci": [], "usb": []}, "pci": {}, "usb": {},
+                "guests": [{"vmid": 100, "kind": "qemu", "name": "a", "status": "stopped",
+                            "current": {}, "pending": {}}]}
+        unavailable = paramiko.ssh_exception.NoValidConnectionsError(
+            {("192.0.2.1", 22): ConnectionRefusedError()})
+        adapter.command = Mock(side_effect=[unavailable, (0, json.dumps(data))])
+        live = adapter.snapshot()
+        self.assertEqual(adapter.command.call_count, 2)
+        self.assertEqual(live[A]["state"], "stopped")
+        self.assertEqual(live[B]["state"], "unknown")
+        self.assertEqual(live[C]["state"], "unknown")
+        adapter.command = Mock(return_value=(0, json.dumps(data)))
+        self.assertEqual(adapter.snapshot()[A]["node"], "pve-b")
+        self.assertEqual(adapter.command.call_count, 1)
+        cfg = config()
+        self.assertFalse(plan(live, [A], cfg)[1])
+        cfg["guest_power"]["exclusive_groups"] = {"shared": [A, C]}
+        self.assertFalse(plan(live, [A], cfg)[0])
+        data["quorate"] = False
+        adapter.command = Mock(return_value=(0, json.dumps(data)))
+        with self.assertRaisesRegex(ValueError, "quorum"):
+            adapter.snapshot()
+
+    def test_online_peer_ssh_unavailable_and_authentication_not_swallowed(self):
+        import paramiko
+        targets = {node: {"platform": "proxmox", "enabled": True, "transport": "ssh", "scope": "lab"}
+                   for node in ("pve-a", "pve-b")}
+        adapter = pve.ProxmoxPower(targets, {}, Mock(), Mock())
+        data = {"node": "pve-a", "quorate": True,
+                "nodes": [{"node": node, "status": "online"} for node in targets],
+                "placements": [{"vmid": 100, "node": "pve-a", "kind": "qemu"},
+                               {"vmid": 101, "node": "pve-b", "kind": "qemu"}],
+                "ha": [], "maps": {"pci": [], "usb": []}, "pci": {}, "usb": {},
+                "guests": [{"vmid": 100, "kind": "qemu", "name": "a", "status": "stopped",
+                            "current": {}, "pending": {}}]}
+        adapter.command = Mock(side_effect=[(0, json.dumps(data)), TimeoutError()])
+        self.assertEqual(adapter.snapshot()[B]["state"], "unknown")
+        adapter.command = Mock(side_effect=[(0, json.dumps(data)), paramiko.AuthenticationException()])
+        with self.assertRaises(paramiko.AuthenticationException):
             adapter.snapshot()
 
     def test_node_limited_offline_peer_and_quorum(self):
@@ -441,6 +493,33 @@ class CLIIntegrationTests(unittest.TestCase):
                 self.assertTrue(ready.called and collect.called)
                 self.assertEqual(collect.call_args.args[0]["expected_macs"], {"BC:24:11:12:34:56"})
                 self.assertEqual(collect.call_args.args[0]["parent_host"], "pve-a")
+
+    def test_scope_preview_skips_offline_guest_without_failure(self):
+        from argparse import Namespace
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg = config()
+            cfg["defaults"] = {"credentials": "LINUX", "port": 22, "escalation": "none",
+                               "connect_timeout": 5, "command_timeout": 30}
+            cfg["targets"] = {n: {"scope": "lab", "platform": "proxmox",
+                                  "enabled": True, "transport": "ssh"} for n in ("pve-a", "pve-b")}
+            cfg["guests"] = {A: {"name": "a", "policy": "managed"},
+                             B: {"name": "b", "policy": "managed"}}
+            cfg["out_dir"] = "reports"
+            path = base / "config.yaml"
+            path.write_text(yaml.safe_dump(cfg))
+            args = Namespace(config=path, host=None, scope="lab", apply=False, recover=False,
+                             acknowledge=False, no_power_management=False, no_interruptions=True, tailscale=False)
+            secrets = {"LINUX_USERNAME": "root", "LINUX_PASSWORD": "fake"}
+            offline = guest(B, "unknown", unknown=["unobserved-node"], node="pve-b")
+            offline.update(macs=[], fingerprint=None)
+            adapter = FakePVE({A: guest(A), B: offline}, base / "state" / "guest-power-journal.json")
+            with patch.object(self.controller, "BASE", base), patch.object(
+                    self.controller.proxmox_power, "ProxmoxPower", return_value=adapter):
+                self.assertEqual(self.controller.refresh_guests(args, cfg["targets"], secrets), 0)
+                self.assertFalse(adapter.calls)
+                args.host = B
+                self.assertEqual(self.controller.refresh_guests(args, cfg["targets"], secrets), 1)
 
 
 if __name__ == "__main__":

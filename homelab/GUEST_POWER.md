@@ -37,9 +37,16 @@ are reported separately; a nonzero exit indicates at least one blocked or
 failed operation. The default preview inspects every configured enabled PVE
 scope; `--scope` limits candidates to one cluster or standalone node, and
 `--host` requires an exact scoped ID, not a VM name. Related scopes are
-included when required by resource or dependency declarations. In full-scope mode every member of an inspected Proxmox scope must be
-configured, enabled and online; quorum is required. Unsupported/unreachable
-or inconsistent evidence fails closed.
+included when required by resource or dependency declarations. In full-scope mode every cluster member must be configured, but offline or
+disabled nodes do not abort the independent online work. The controller
+selects a reachable node with affirmative quorum, reads current cluster
+membership/placement and probes other enabled, online SSH targets. Offline
+and SSH-unavailable nodes stay unobserved, and their guests are skipped by
+scope runs (an explicitly selected unavailable guest is blocked). A
+declared cross-node resource group or dependency involving an unobserved
+guest still blocks the affected plan. Inconsistent membership, placement,
+HA or mapping evidence and authentication or host-key errors fail closed.
+No reachable quorate seed means no power actions for the scope.
 
 Use `--node pve01` for the conservative **node-local** workflow when another
 cluster member is offline. The selected node must be online and report
@@ -135,8 +142,18 @@ guest_power:
   are correlated with live cluster PCI/USB mapping entries on the correct
   node/scope. Known alternative mapping resources are conservatively
   unioned; an ambiguous allocation is not silently selected.
+- Extra QEMU `args:` are classified on the node rather than treated as
+  automatically physical hardware. Known virtual devices (including dummy
+  audio, emulated HDA and standard machine/CPU/firmware options) do not create
+  an exclusive resource. Explicit `vfio-pci,host=...` and unambiguous
+  `usb-host` references are resolved through the same live PCI/IOMMU/USB
+  evidence as native PVE fields. Direct raw host-device paths, unknown
+  device models/options, mediated GPU and unresolved USB selectors are
+  flagged by fixed categories. Raw arguments or private values never leave
+  the node; an opaque digest detects changes. The classifier is deliberately
+  allowlisted, not a general QEMU emulator.
 - Mediated or alternative mappings, shared GPU nodes, SR-IOV allocation,
-  raw/custom QEMU/LXC device configuration, and uncertain USB allocation
+  raw/custom LXC device configuration and unresolved QEMU or USB allocation
   need operator review. Only after resolving an ambiguous guest's hardware
   behavior can you set `power.reviewed_resources: true` on that guest.
   This acknowledges the unresolved resource slots and retains any known
@@ -155,7 +172,8 @@ guest_power:
 The controller verifies known SSH host keys, root privileges and the actual
 Proxmox hostname. It refreshes cluster membership, quorum, placements, HA ownership,
 status/current, QMP/LXC running state, current and pending configuration,
-PCI/USB maps and live hardware references on **every** required PVE node in full-scope mode (selected node only in node-local mode).
+PCI/USB maps and live hardware references on each observed online PVE node
+in full-scope mode (selected node only in node-local mode).
 Unknown, frozen, paused, suspended, migrating, locked, pending-config and
 HA-managed guests are not eligible for power transitions. Running process
 identity uses the host boot ID, PID and process start time. Physical devices
@@ -235,7 +253,7 @@ preview/apply against a mocked adapter. They do **not** operate a real VM.
 
 Required operator acceptance before enabling scheduled use:
 
-1. Verify node-limited preview with a peer offline while the selected node is quorate; then verify the full-scope preview against PVE UI and the actual cluster, including an
+1. Verify both full-scope and node-limited preview with a peer offline and a reachable quorate node; compare the online and unobserved guest placements against the PVE UI, including an
    untouched running guest, stopped Linux LXC, stopped Windows VM, fresh
    report, protected running guest and an excluded guest. Check current
    versus pending config, PVE version and the node's native status/power

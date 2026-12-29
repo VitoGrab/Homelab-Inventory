@@ -7,8 +7,8 @@ sends an Intel AMT/vPro command.
 
 ## Configuration
 
-Set an explicit wake policy on an existing, enabled direct SSH or WinRM
-target. The example uses fictional network parameters.
+Set an explicit wake policy on an existing, enabled direct physical
+target. OS transport and OS credentials are not required to send WOL. The example uses fictional network parameters.
 
 ```yaml
 host_wake:
@@ -38,45 +38,42 @@ The relay is authenticated using the existing verified SSH host key and
 hostname; no additional package or privilege is required. It must have an
 up IPv4 interface directly attached to the broadcast subnet. Specify
 `interface` if multiple attachments are present. Only UDP port 7 or 9 is
-accepted. The target's own authenticated collection transport remains
-the source of readiness confirmation.
+accepted. The target's own authenticated collection transport is used only when
+explicitly requesting a post-send readiness check.
 
 See [Intel's Wake-on-LAN overview](https://www.intel.com/content/www/us/en/support/articles/000005793/ethernet-products.html)
 for hardware/firmware and power-state requirements. The UDP packet is sent
 on the selected relay's LAN, not sent as a broadcast through Tailscale.
 The controller can reach a LAN relay via its configured working SSH route.
 
-## Preview and explicit wake
+## Explicit wake
 
-From the tooling checkout:
+After the operator opts in by setting `host_wake.enabled: true`, run:
 
 ```bash
 ../.venv/bin/python collect-inventory.py wake-host --host desktop01
 ```
 
-Preview validates the configured target and the relay's live LAN attachment;
-no magic packet is transmitted. Once the operator opts in by setting
-`host_wake.enabled: true`, run:
+This command **sends the packet immediately** after validating the relay's
+direct LAN attachment. There is no default preview and no `--apply`
+requirement. A per-target `wake.enabled: false` independently forbids
+sending. The success marker MAGIC_PACKET_SENT confirms the relay sent the
+three datagrams, not that the host powered on. The host can be running or
+unreachable for other reasons; no prior power state is claimed. No OS
+connection, OS credentials or WinRM setup is needed for WOL.
+
+Optionally request a bounded authenticated readiness check **after** sending:
 
 ```bash
-../.venv/bin/python collect-inventory.py wake-host --host desktop01 --apply
+../.venv/bin/python collect-inventory.py wake-host --host desktop01 --wait
 ```
 
-A per-target `wake.enabled: false` independently forbids sending. The
-workflow checks whether the target is already authenticated and its hostname
-and configured MAC match. If so, it reports ALREADY_READY and sends nothing.
-Authentication, certificate or host-key errors and identity mismatches
-abort instead of being interpreted as a powered-off target.
-
-If the endpoint is unavailable, the relay sends three standard magic packets
-to the single configured broadcast address; the controller polls the
-authenticated SSH/WinRM endpoint with the bounded wake timeout. A
-MAGIC_PACKET_SENT result alone is not proof of wake; READY requires verified
-hostname and MAC. SENT_UNVERIFIED means packets were dispatched but the
-target did not become ready in time. WOL cannot distinguish an off host from
-a running host with an unreachable OS transport. No prior power state is
-claimed or restored and no automated shutdown is performed. Ordinary
-inventory collection can be run separately once ready.
+READY requires verified hostname and configured MAC. SENT_UNVERIFIED means
+the packet was transmitted but optional readiness failed or timed out,
+including missing SSH/WinRM credentials. The optional verification returns
+nonzero when it cannot establish identity, without undoing WOL. No
+automated shutdown is performed. Ordinary inventory collection can be
+run separately once ready.
 
 ## Next steps
 
@@ -87,6 +84,6 @@ operations. Do not treat a WOL-capable physical machine as necessarily
 supporting AMT. Remote power-on for Proxmox nodes must also consider quorum,
 storage/network availability and guest autostart.
 
-Offline tests simulate relay validation, exact packet bytes, preview, global
-opt-in, hostname mismatch and authenticated readiness. Live packet delivery
+Offline tests simulate relay validation, exact packet bytes, global
+opt-in, hostname mismatch, sending without target credentials and optional readiness. Live packet delivery
 and wake have not yet been validated.

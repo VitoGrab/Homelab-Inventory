@@ -67,7 +67,7 @@ targets:
     #   method: wol
     #   mac: "12:34:56:78:9A:BC"
     #   broadcast: 192.0.2.255
-    #   relay: pve01
+    #   relay: local  # or another enabled SSH host on the target LAN
     #   interface: vmbr0  # optional, required if broadcast attachment is ambiguous
 
 # Guest keys are <hypervisor scope>:<VMID> for Proxmox.

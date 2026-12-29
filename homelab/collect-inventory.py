@@ -1142,6 +1142,13 @@ def refresh_guests(args, targets, secrets):
             if key not in live:
                 preblocked[key] = "Guest absent from fresh cluster evidence"
                 continue
+            if "unobserved-node" in live[key]["unknown"]:
+                message = f"Owner {live[key]['node']} unavailable or unobserved"
+                if args.host:
+                    preblocked[key] = message
+                else:
+                    print(f"{key}: SKIPPED — {message}")
+                continue
             if live[key]["state"] == "running":
                 print(f"{key}: SKIPPED — already running; use ordinary collection")
                 continue
@@ -1240,42 +1247,38 @@ def physical_wake_probe(target, secrets, mac, remaining=10):
 
 
 def wake_host(args, targets, secrets):
-    """Explicit physical wake pilot; never power off or combine with guest refresh."""
+    """Send an explicitly requested WOL packet independently of OS access."""
     config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     plan = host_wake.settings(config, targets, args.host)
-    if args.apply and not plan["enabled"]:
+    if not plan["enabled"]:
         raise ValueError("host_wake.enabled or target wake policy is disabled")
     target = targets[args.host]
-    # Check credentials/config before dispatch; do not send a wake packet on
-    # authentication or verified identity errors.
-    if target["transport"] == "winrm":
-        windows_collection.connection_options({**target, "key": "target:" + target["name"]}, secrets)
-    elif not secrets.get(target["credentials"] + "_USERNAME") or not secrets.get(target["credentials"] + "_PASSWORD"):
-        raise ValueError("Missing wake target SSH credentials")
     state_dir = BASE / "state"
     state_dir.mkdir(mode=0o700, exist_ok=True)
     with (state_dir / "collection.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        info = host_wake.relay_command(plan, targets, secrets, open_discovery_ssh, run_command)
-        print(f"{args.host}: WOL relay={plan['relay']}/{info['interface']}, "
-              f"broadcast={plan['broadcast']}:{plan['port']}, MAC={plan['mac']}")
-        if not args.apply:
-            print("Preview only; no magic packet sent")
-            if not plan["enabled"]:
-                print("Physical wake is disabled in configuration")
+        # The relay validates the connected LAN immediately before transmission.
+        # No target OS connection or credentials are required to send WOL.
+        info = host_wake.relay_command(plan, targets, secrets, open_discovery_ssh, run_command, send=True)
+        print(f"{args.host}: MAGIC_PACKET_SENT — relay={plan['relay']}/{info['interface']}, "
+              f"broadcast={plan['broadcast']}:{plan['port']}, MAC={plan['mac']}", flush=True)
+        if not getattr(args, "wait", False):
+            print("Transmission complete; physical power state not verified")
             return 0
+        # Authenticated readiness is an optional post-send check, not a
+        # prerequisite for WOL. Requested verification has its own outcome.
+        if target.get("transport") not in ("ssh", "winrm"):
+            print(f"{args.host}: SENT_UNVERIFIED — no supported OS readiness transport")
+            return 1
         def probe(remaining):
             return physical_wake_probe(target, secrets, plan["mac"], min(remaining, 10))
-        if probe(10):
-            print(f"{args.host}: ALREADY_READY — authenticated target identity verified")
-            return 0
-        host_wake.relay_command(plan, targets, secrets, open_discovery_ssh, run_command, send=True)
-        print(f"{args.host}: MAGIC_PACKET_SENT — waiting for authenticated readiness", flush=True)
         try:
             with guest_power.bounded(plan["timeout"], "Host wake readiness"):
                 ready = host_wake.wait_ready(probe, plan["timeout"])
-        except TimeoutError:
-            ready = False
+        except (windows_collection.WindowsError, ValueError, KeyError, paramiko.SSHException, OSError) as exc:
+            detail = exc.status if isinstance(exc, windows_collection.WindowsError) else type(exc).__name__
+            print(f"{args.host}: SENT_UNVERIFIED — optional readiness check failed ({detail})")
+            return 1
         if not ready:
             print(f"{args.host}: SENT_UNVERIFIED — target did not become ready before deadline")
             return 1
@@ -1486,9 +1489,10 @@ def main():
     recovery.add_argument("--acknowledge", action="store_true", help="Verify original states after manual reconciliation")
     power.add_argument("--no-tailscale", dest="tailscale", action="store_false")
     power.set_defaults(tailscale=True)
-    wake = sub.add_parser("wake-host", help="Preview or explicitly wake a configured physical host over LAN")
+    wake = sub.add_parser("wake-host", help="Send a Wake-on-LAN packet to an explicitly configured physical host")
     wake.add_argument("--host", required=True, help="Exact direct physical target key")
-    wake.add_argument("--apply", action="store_true", help="Send a magic packet after validating global and target policy")
+    wake.add_argument("--wait", action="store_true", help="After sending, optionally verify authenticated SSH/WinRM readiness")
+    wake.add_argument("--apply", action="store_true", help=argparse.SUPPRESS)  # legacy CLI compatibility
     config_scan = sub.add_parser("collect-config", help="Collect selected local configuration and package drift")
     config_scan.add_argument("--host")
     config_scan.add_argument("--include-guests", action="store_true", help="Include cached, managed running Linux guests")

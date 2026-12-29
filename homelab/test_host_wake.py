@@ -88,7 +88,7 @@ class HostWakeTests(unittest.TestCase):
             host_wake.relay_command(plan, cfg["targets"], {}, Mock(), run, send=True)
         self.assertEqual(run.call_count, 1)
 
-    def test_cli_wake_disabled_preview_apply_and_ready(self):
+    def test_cli_wake_disabled_then_send_without_target_credentials(self):
         from argparse import Namespace
         spec = importlib.util.spec_from_file_location("controller", Path(__file__).with_name("collect-inventory.py"))
         controller = importlib.util.module_from_spec(spec)
@@ -98,19 +98,44 @@ class HostWakeTests(unittest.TestCase):
             base = Path(tmp)
             path = base / "config.yaml"
             path.write_text(yaml.safe_dump(cfg))
-            args = Namespace(config=path, host="desktop", apply=False)
-            relay = Mock(return_value={"interface": "eth0", "source": "192.0.2.10", "sent": False})
+            args = Namespace(config=path, host="desktop", wait=False)
+            relay = Mock(return_value={"interface": "eth0", "source": "192.0.2.10", "sent": True})
             with patch.object(controller, "BASE", base), patch.object(
-                    controller.windows_collection, "connection_options"), patch.object(
+                    controller.windows_collection, "connection_options", side_effect=AssertionError("not allowed")) as opts, patch.object(
                     controller.host_wake, "relay_command", relay), patch.object(
-                    controller, "physical_wake_probe", side_effect=[False, True]) as probe:
-                self.assertEqual(controller.wake_host(args, cfg["targets"], {}), 0)
-                self.assertFalse(any(c.kwargs.get("send") for c in relay.call_args_list))
-                args.apply = True
+                    controller, "physical_wake_probe", side_effect=AssertionError("not allowed")) as probe:
                 with self.assertRaisesRegex(ValueError, "disabled"):
                     controller.wake_host(args, cfg["targets"], {})
-                self.assertFalse(probe.called)
+                self.assertFalse(relay.called)
                 cfg["host_wake"]["enabled"] = True
                 path.write_text(yaml.safe_dump(cfg))
                 self.assertEqual(controller.wake_host(args, cfg["targets"], {}), 0)
-                self.assertEqual(sum(bool(c.kwargs.get("send")) for c in relay.call_args_list), 1)
+                self.assertEqual(relay.call_count, 1)
+                self.assertTrue(relay.call_args.kwargs["send"])
+                self.assertFalse(probe.called or opts.called)
+                # A WOL-only record does not need an OS collection transport.
+                cfg["targets"]["desktop"].pop("transport")
+                path.write_text(yaml.safe_dump(cfg))
+                self.assertEqual(controller.wake_host(args, cfg["targets"], {}), 0)
+
+    def test_optional_readiness_is_after_send_even_with_missing_credentials(self):
+        from argparse import Namespace
+        spec = importlib.util.spec_from_file_location("controller", Path(__file__).with_name("collect-inventory.py"))
+        controller = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(controller)
+        cfg = config()
+        cfg["host_wake"]["enabled"] = True
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            path = base / "config.yaml"
+            path.write_text(yaml.safe_dump(cfg))
+            args = Namespace(config=path, host="desktop", wait=True)
+            relay = Mock(return_value={"interface": "eth0", "source": "192.0.2.10", "sent": True})
+            def verify(*a):
+                self.assertTrue(relay.call_args.kwargs["send"])
+                raise controller.windows_collection.WindowsError("UNCONFIGURED", "Missing credentials")
+            with patch.object(controller, "BASE", base), patch.object(
+                    controller.host_wake, "relay_command", relay), patch.object(
+                    controller, "physical_wake_probe", side_effect=verify):
+                self.assertEqual(controller.wake_host(args, cfg["targets"], {}), 1)
+                self.assertEqual(relay.call_count, 1)

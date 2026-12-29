@@ -25,9 +25,8 @@ def settings(config, targets, name):
     if name not in targets:
         raise ValueError("Unknown physical wake target")
     target = targets[name]
-    if (target.get("enabled") is not True or target.get("parent_guest")
-            or target.get("transport") not in ("ssh", "winrm")):
-        raise ValueError("Wake target must be an enabled direct SSH/WinRM host")
+    if target.get("enabled") is not True or target.get("parent_guest"):
+        raise ValueError("Wake target must be an enabled direct physical host")
     global_settings = config.get("host_wake", {})
     if not isinstance(global_settings, dict) or set(global_settings) - {"enabled"}:
         raise ValueError("Invalid host_wake configuration")

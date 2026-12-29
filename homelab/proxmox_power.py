@@ -3,6 +3,9 @@ import hashlib
 import json
 import re
 import shlex
+from pathlib import Path
+
+import paramiko
 
 NODE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 MAC = re.compile(r"(?i)(?:[0-9a-f]{2}:){5}[0-9a-f]{2}")
@@ -13,7 +16,7 @@ USB_PORT = re.compile(r"[0-9]+-[0-9]+(?:\.[0-9]+)*")
 
 # Execute on the verified node. Never export full guest configuration,
 # arbitrary command lines, cloud-init values, or hardware serials.
-PROBE = r'''
+PROBE = Path(__file__).with_name('qemu_args.py').read_text(encoding='utf-8') + r'''
 import glob, json, os, re, socket, subprocess, sys
 from pathlib import Path
 
@@ -34,8 +37,9 @@ def has_quorum(nodes):
 
 def selected(config):
     keys = re.compile(r"^(?:net\d+|hostpci\d+|usb\d+|dev\d+|mp\d+|lock|digest|args|lxc|lxc\..*|hookscript)$")
-    return {k: (True if k in ("args", "hookscript", "lxc") or k.startswith("lxc.") else
-                (v.split(",", 1)[0] if re.fullmatch(r"mp\d+", k) else v))
+    return {k: (classify_qemu_args(v) if k == "args" else
+                (True if k in ("hookscript", "lxc") or k.startswith("lxc.") else
+                 (v.split(",", 1)[0] if re.fullmatch(r"mp\d+", k) else v)))
             for k, v in config.items() if keys.fullmatch(k)}
 
 def token(kind, vmid, status):
@@ -225,7 +229,22 @@ def hardware_resources(config, node, scope, maps, pci, usb):
                     physical(kind, opts["host"])
             except (ValueError, KeyError, TypeError, AttributeError):
                 unknown.append(slot)
-        elif (re.fullmatch(r"dev\d+", slot) or slot in ("args", "hookscript", "lxc")
+        elif slot == "args":
+            # The remote classifier returns only normalized device references,
+            # fixed unresolved categories, and a digest; never the actual args.
+            if not isinstance(value, dict):
+                unknown.append("args")
+                continue
+            unresolved = list(value.get("unknown", []))
+            for kind in ("pci", "usb"):
+                for reference in value.get(kind, []):
+                    try:
+                        physical(kind, reference)
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        unresolved.append(kind + "-device")
+            if unresolved:
+                unknown.append("args:" + ",".join(sorted(set(unresolved))))
+        elif (re.fullmatch(r"dev\d+", slot) or slot in ("hookscript", "lxc")
               or slot.startswith(("lxc.mount", "lxc.cgroup", "lxc.hook"))
               or (re.fullmatch(r"mp\d+", slot) and str(value).startswith("/dev/"))):
             unknown.append(slot)
@@ -266,8 +285,11 @@ def guest_evidence(scope, node, row, evidence):
 
 class ProxmoxPower:
     def __init__(self, targets, secrets, open_ssh, run, probe_timeout=300, node_limit=None):
-        self.targets = {name: t for name, t in targets.items()
-                        if t.get("platform") == "proxmox" and t.get("enabled") and t.get("transport") == "ssh"}
+        self.members = {name: t for name, t in targets.items() if t.get("platform") == "proxmox"}
+        self.targets = {name: t for name, t in self.members.items()
+                        if t.get("enabled") and t.get("transport") == "ssh"}
+        self.recent_nodes = set()
+        self.node_diagnostics = {}
         self.secrets, self.open_ssh, self.run = secrets, open_ssh, run
         self.probe_timeout = probe_timeout
         self.node_limit = node_limit
@@ -275,7 +297,7 @@ class ProxmoxPower:
             raise ValueError("Selected node is not an enabled Proxmox SSH target")
         if not self.targets:
             raise ValueError("No enabled Proxmox SSH targets")
-        for name, target in self.targets.items():
+        for name, target in self.members.items():
             if not NODE.fullmatch(name) or not isinstance(target.get("scope"), str) or not NODE.fullmatch(target["scope"]):
                 raise ValueError("Invalid Proxmox node or scope")
 
@@ -298,34 +320,82 @@ class ProxmoxPower:
         finally:
             client.close()
 
-    def snapshot(self):
-        results = {}
-        for node in ([self.node_limit] if self.node_limit else sorted(self.targets)):
+    def _probe_node(self, node):
+        try:
             rc, raw = self.command(node, ["python3", "-I", "-c", PROBE, node], self.probe_timeout)
-            if rc:
-                raise ValueError(f"{node}: live power evidence failed")
-            results[node] = json.loads(raw)
+        except (paramiko.BadHostKeyException, paramiko.AuthenticationException):
+            # An identity or authentication failure is not an offline node.
+            raise
+        except (paramiko.ssh_exception.NoValidConnectionsError, OSError):
+            return None
+        if rc:
+            raise ValueError(f"{node}: live power evidence failed")
+        return json.loads(raw)
+
+    def _diagnostic(self, node, status):
+        if self.node_diagnostics.get(node) != status:
+            self.node_diagnostics[node] = status
+            if status != "observed":
+                print(f"{node}: SKIPPED — {status}; guests remain unobserved", flush=True)
+
+    def snapshot(self):
         output = {}
         for scope in sorted({t["scope"] for t in self.targets.values()}):
-            members = {n for n, t in self.targets.items() if t["scope"] == scope}
+            members = {n for n, t in self.members.items() if t["scope"] == scope}
+            eligible = members & set(self.targets)
+            # Prefer a recently reachable seed, but always read current cluster
+            # membership. Do not retry every known offline peer on every action.
+            order = ([self.node_limit] if self.node_limit else
+                     sorted(eligible, key=lambda n: (n not in self.recent_nodes, n)))
+            results, unreachable = {}, set()
+            seed = None
+            for node in order:
+                data = self._probe_node(node)
+                if data is None:
+                    unreachable.add(node)
+                    self._diagnostic(node, "SSH unavailable")
+                    continue
+                if data.get("quorate") is not True:
+                    unreachable.add(node)
+                    self._diagnostic(node, "no confirmed cluster quorum")
+                    continue
+                seed = data
+                results[node] = data
+                break
+            if seed is None:
+                raise ValueError(f"{scope}: no reachable node with confirmed cluster quorum")
+            membership = {r["node"]: r["status"] for r in seed["nodes"]}
+            if set(membership) != members or len(membership) != len(seed["nodes"]):
+                raise ValueError(f"{scope}: incomplete cluster membership; configure every known PVE node")
+            if not self.node_limit:
+                for node in sorted(members):
+                    if node in results:
+                        continue
+                    if node not in eligible:
+                        self._diagnostic(node, "target disabled or not configured for SSH")
+                    elif membership[node] != "online":
+                        self._diagnostic(node, f"cluster status {membership[node]}")
+                    elif node not in unreachable:
+                        data = self._probe_node(node)
+                        if data is None:
+                            self._diagnostic(node, "SSH unavailable despite cluster online status")
+                        else:
+                            results[node] = data
             placement, shared_evidence = None, None
-            probed = [n for n in sorted(members) if n in results]
-            if not probed:
-                raise ValueError(f"{scope}: no live evidence for scope")
-            for node in probed:
-                data = results[node]
+            for node, data in sorted(results.items()):
                 shared = (data["maps"], sorted(data["ha"]))
                 if shared_evidence is not None and shared != shared_evidence:
                     raise ValueError(f"{scope}: cluster resource mappings or HA policy changed during snapshot")
                 shared_evidence = shared
-                if (data["node"] != node or {r["node"] for r in data["nodes"]} != members
-                        or not any(r["node"] == node and r["status"] == "online" for r in data["nodes"])
-                        or (not self.node_limit and any(r["status"] != "online" for r in data["nodes"]))):
-                    raise ValueError(f"{scope}: incomplete or offline cluster membership")
+                observed_membership = {r["node"]: r["status"] for r in data["nodes"]}
+                if (data["node"] != node or observed_membership != membership
+                        or observed_membership.get(node) != "online"):
+                    raise ValueError(f"{scope}: cluster membership/status changed during snapshot")
                 if data.get("quorate") is not True:
                     raise ValueError(f"{scope}: no confirmed cluster quorum")
                 seen = {(str(r["vmid"]), r["node"], r["kind"]) for r in data["placements"]}
-                if len(seen) != len(data["placements"]) or any(n not in members for _, n, _ in seen):
+                if (len(seen) != len(data["placements"]) or len({vmid for vmid, _, _ in seen}) != len(seen)
+                        or any(n not in members for _, n, _ in seen)):
                     raise ValueError(f"{scope}: invalid cluster guest placement")
                 if placement is not None and seen != placement:
                     raise ValueError(f"{scope}: cluster placement changed during snapshot")
@@ -341,21 +411,24 @@ class ProxmoxPower:
                     if key in output:
                         raise ValueError(f"{key}: duplicate guest ownership")
                     output[key] = guest_evidence(scope, node, row, data)
-            if self.node_limit:
-                for vmid, owner, kind in sorted(placement):
-                    if owner == self.node_limit:
-                        continue
-                    if not vmid.isdecimal() or int(vmid) < 100 or kind not in ("qemu", "lxc"):
-                        raise ValueError("Invalid remote guest identity")
-                    key = f"{scope}:{vmid}"
-                    if key in output:
-                        raise ValueError(f"{key}: duplicate guest ownership")
-                    # Placement is quorum-backed, but remote state/allocation
-                    # is not observed. Never infer stopped from offline nodes.
-                    output[key] = {"scope": scope, "node": owner, "vmid": int(vmid),
-                                   "kind": kind, "name": "", "state": "unknown", "status": "unknown",
-                                   "token": None, "macs": [], "resources": [],
-                                   "unknown": ["unobserved-node"], "fingerprint": None}
+                self._diagnostic(node, "observed")
+            self.recent_nodes.difference_update(members)
+            self.recent_nodes.update(results)
+            for vmid, owner, kind in sorted(placement):
+                if owner in results:
+                    continue
+                if not vmid.isdecimal() or int(vmid) < 100 or kind not in ("qemu", "lxc"):
+                    raise ValueError("Invalid unobserved guest identity")
+                key = f"{scope}:{vmid}"
+                if key in output:
+                    raise ValueError(f"{key}: duplicate guest ownership")
+                # Placement is quorum-backed, but power and resource ownership
+                # remain unknown. Physical PCI/USB conflicts are node-local;
+                # cross-node manually declared groups/dependencies still block.
+                output[key] = {"scope": scope, "node": owner, "vmid": int(vmid),
+                               "kind": kind, "name": "", "state": "unknown", "status": "unknown",
+                               "token": None, "macs": [], "resources": [],
+                               "unknown": ["unobserved-node"], "fingerprint": None}
         return output
 
     def change(self, guest, desired, timeout):
