@@ -1,9 +1,10 @@
-# Inventory automation — Stages 1–7
+# Inventory automation — Stages 1–7b
 
 The controller checks connectivity, authentication and privileges, discovers
 Proxmox, Unraid and TrueNAS guests, and updates verified inventory reports.
 Windows remote collection over WinRM is complete (Stage 7; live LAN and Tailnet collection validated).
-No guests are started and active scanning stays opt-in.
+Ordinary collection and discovery do not start guests; Stage 7b adds a separate,
+opt-in Proxmox power workflow (deployment acceptance pending). Active scanning stays opt-in.
 
 ## Setup on inventory controller
 
@@ -157,7 +158,7 @@ follows:
 2. Remote Windows collection exclusively through WinRM (Stage 7, completed; LAN and Tailnet validated).
 3. Deterministic inventory report normalization (completed follow-up to Stage 7).
    See [report normalization](#report-normalization).
-4. Controlled refresh of stopped VMs and LXCs (Stage 7b).
+4. Controlled refresh of stopped VMs and LXCs (Stage 7b, implemented; live deployment acceptance pending).
 5. Notifications (Stage 8).
 6. Scheduled collection and systemd timers (Stage 9).
 
@@ -276,83 +277,20 @@ Design requirements:
 - Keep private network metadata, credentials and raw responses out of the
   public repository. No administrative API or OAuth credentials are required.
 
-### Controlled refresh of stopped VMs and LXCs (Stage 7b, planned)
+### Controlled refresh of stopped VMs and LXCs (Stage 7b, implemented; acceptance pending)
 
-Extend guest collection so that stale or missing internal reports can be
-refreshed by temporarily starting eligible stopped VMs and system containers.
-When an exclusive resource is occupied, the workflow may also temporarily
-shut down an eligible running guest, transfer resource access by starting
-another guest, and restore the original power state after collection.
-This is a future, explicitly authorized power-management workflow, not a
-change to the current read-only discovery/collection behavior.
+The separate `refresh-guests` action previews a live, scoped Proxmox power plan
+for missing or stale managed guest inventory. The global opt-in defaults off;
+even when enabled, `--apply` is required. Existing Linux, Windows, HAOS,
+discovery and host-configuration commands remain read-only with respect to
+guest power. The workflow reuses the authenticated internal collectors,
+handles exclusive PCI/USB resources and declared dependencies, journals
+changes before dispatch, and restores original power states when safe.
 
-Requirements:
-
-- Global opt-in for temporary guest power management, with per-guest opt-out
-  and a CLI opt-out for individual runs. The feature remains disabled until
-  configured. Once enabled, temporary starts and graceful interruption of
-  running resource blockers are permitted within the configured policy,
-  unless excluded. Provide independent per-guest exclusions for automatic
-  starts and interruptions, and a run-level option to forbid interruptions.
-  Only explicitly managed guests are eligible for internal collection;
-  pending, host-only, retired, archived and explicitly excluded guests are
-  never started automatically. Do not interrupt unmanaged or unclassified
-  resource owners unless the operator has explicitly included them in the
-  power-management policy. A protected running owner blocks the conflicting
-  collection; do not override its opt-out.
-- Configurable maximum age of the last successful internal inventory report,
-  globally and optionally per guest. A missing successful report is eligible
-  only under the same authorization and safety rules. Do not use the age of
-  a hypervisor discovery record as a substitute.
-- Before any power action, refresh guest ownership, power state, host
-  availability and applicable resource constraints. Use stable scoped guest
-  IDs rather than names. Suspended, paused, locked, migrating or unknown-state
-  guests are not treated as stopped or safe interruption candidates.
-- Permit manually declared dependency ordering, required-running guests,
-  mutual exclusions and exclusive resource groups (e.g. direct GPU/PCI/USB
-  passthrough). Check live resource-group occupancy before each transition;
-  serialize conflicting workloads. A running guest may be gracefully shut
-  down if it blocks an authorized stale guest and the interruption policy
-  permits it. Do not change passthrough configuration or detach a device
-  from a running guest. Wait for confirmed shutdown and resource availability
-  before starting the next guest. Manual resource declarations must account
-  for all relevant owners, including guests not selected for collection.
-  Use collected PCI/USB resource mappings and direct passthrough references
-  as evidence for conflict detection, resolving them within the correct
-  cluster and node. Retain manual overrides for alternative devices,
-  mediated devices, SR-IOV and uncertain allocation.
-- Evaluate declared dependencies and affected dependents before interrupting
-  a running guest. If additional dependent guests must be stopped, every
-  affected guest must be eligible for interruption; stop dependents before
-  their dependencies and restore in the opposite order. Do not start
-  undeclared dependencies or proceed through a dependency cycle, protected
-  guest, uncertain resource ownership or incompatible live state. Prefer
-  collecting all eligible stale guests in a resource group in one planned
-  sequence to avoid unnecessary shutdown/restart cycles.
-- Support a preview showing planned starts, interruptions, resource conflicts,
-  dependencies, collection order and restoration actions. Use bounded
-  boot/readiness, collection and graceful-shutdown timeouts; reuse the
-  authenticated SSH/WinRM collectors and their identity checks.
-- Track original power states and persist an operation journal under a lock
-  before changing them. After collection, including failure, shut down guests
-  temporarily started by the workflow and restart guests temporarily stopped
-  by it, respecting dependencies and exclusive resources. Leave unrelated
-  running guests untouched. Recheck live state and ownership before each
-  action; do not blindly override concurrent operator changes. Reconcile
-  interrupted runs conservatively, never force power-off by default, and
-  report incomplete cleanup or failed restoration for manual intervention.
-  Restoration concerns power state, not the contents of volatile guest memory
-  or continuity of applications.
-- Preserve the last successful report if boot, collection or verification
-  fails. Record collection and power-management outcomes separately.
-- Start with Proxmox QEMU/LXC; other hypervisors require explicit adapter
-  support and integration validation. Add unit and deployment tests for
-  freshness thresholds, exclusions, direct GPU conflicts with running owners,
-  dependency order, graceful shutdown failure, restoration failure, interrupted
-  runs and concurrent/manual power-state changes before enabling scheduled use.
-
-The exact YAML keys, default freshness interval, and CLI contract will be
-defined during implementation. Schedule integration follows Stage 7b.
+See [controlled guest refresh](GUEST_POWER.md) for policy, recovery commands,
+limitations and the required live deployment acceptance checklist. No
+scheduling, notification, hard power-off or guest configuration changes are
+implemented in this stage. Unraid and TrueNAS power management is unsupported.
 
 ## Router topology and guarded discovery (Stage 3a)
 

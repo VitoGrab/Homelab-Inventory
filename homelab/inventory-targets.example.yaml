@@ -71,12 +71,21 @@ guests:
     address: 192.0.2.50
     policy: managed
     enabled: false
+    # Infrastructure dependencies can be explicitly protected independently.
+    power:
+      allow_start: false
+      allow_interrupt: false
 
   lab-pve:101:
     name: apps01
     address: 192.0.2.51
     policy: managed
     enabled: false
+    # Optional Stage 7b overrides (example only).
+    # power:
+    #   max_age_days: 14
+    #   requires_running: [lab-pve:100]
+    #   depends_on: []  # May temporarily boot explicitly managed dependencies.
 
   lab-pve:102:
     name: win11vm
@@ -92,6 +101,20 @@ guests:
   lab-pve:200:
     name: test-vm
     policy: host-only
+
+# Stage 7b is disabled by default; preview is read-only, apply requires opt-in.
+guest_power:
+  enabled: false
+  max_age_days: 30
+  boot_timeout: 180
+  shutdown_timeout: 120
+  collection_timeout: 300
+  probe_timeout: 300
+  # Include every relevant owner, including unselected/host-only guests.
+  # Use reviewed_resources: true per guest only after resolving ambiguous
+  # passthrough/shared-device allocation manually.
+  exclusive_groups: {}
+  #   shared_gpu: [lab-pve:101, lab-pve:102, lab-pve:200]
 
 network:
   subnets:
