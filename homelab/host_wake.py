@@ -131,12 +131,3 @@ def relay_command(plan, targets, secrets, open_ssh, run, send=False, local_run=N
         raise ValueError("Unexpected wake relay result")
     return info
 
-
-def wait_ready(probe, timeout, interval=3):
-    """Probe returns true only after authenticated identity; errors propagate."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if probe(max(0.1, deadline - time.monotonic())):
-            return True
-        time.sleep(min(interval, max(0, deadline - time.monotonic())))
-    return False

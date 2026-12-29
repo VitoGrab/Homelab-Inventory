@@ -118,6 +118,35 @@ class HostWakeTests(unittest.TestCase):
                 path.write_text(yaml.safe_dump(cfg))
                 self.assertEqual(controller.wake_host(args, cfg["targets"], {}), 0)
 
+    def test_default_wait_uses_network_without_target_credentials(self):
+        from argparse import Namespace
+        from host_wait import Observation
+        spec = importlib.util.spec_from_file_location("controller", Path(__file__).with_name("collect-inventory.py"))
+        controller = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(controller)
+        cfg = config()
+        cfg["host_wake"]["enabled"] = True
+        cfg["targets"]["desktop"].update(address="192.0.2.10", port=5986)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            path = base / "config.yaml"
+            path.write_text(yaml.safe_dump(cfg))
+            args = Namespace(config=path, host="desktop", wait=True, timeout=30, wait_for=None)
+            relay = Mock(return_value={"interface": "eth0", "source": "192.0.2.1", "sent": True})
+            network = Mock()
+            network.sample.return_value = Observation("reply", "silent")
+            with patch.object(controller, "BASE", base), patch.object(
+                    controller.host_wake, "relay_command", relay), patch.object(
+                    controller.host_wait, "NetworkProbe", return_value=network), patch.object(
+                    controller, "physical_wake_probe", side_effect=AssertionError("not allowed")):
+                self.assertEqual(controller.wake_host(args, cfg["targets"], {}), 0)
+                network.sample.assert_called_once()
+                self.assertTrue(relay.call_args.kwargs["send"])
+                args.timeout = 0
+                with self.assertRaises(ValueError):
+                    controller.wake_host(args, cfg["targets"], {})
+                self.assertEqual(relay.call_count, 1)
+
     def test_optional_readiness_is_after_send_even_with_missing_credentials(self):
         from argparse import Namespace
         spec = importlib.util.spec_from_file_location("controller", Path(__file__).with_name("collect-inventory.py"))
@@ -129,10 +158,11 @@ class HostWakeTests(unittest.TestCase):
             base = Path(tmp)
             path = base / "config.yaml"
             path.write_text(yaml.safe_dump(cfg))
-            args = Namespace(config=path, host="desktop", wait=True)
+            args = Namespace(config=path, host="desktop", wait=True, wait_for="authenticated", timeout=30)
             relay = Mock(return_value={"interface": "eth0", "source": "192.0.2.10", "sent": True})
             def verify(*a):
                 self.assertTrue(relay.call_args.kwargs["send"])
+                self.assertGreater(a[3], 10)  # no former ten-second per-probe cap
                 raise controller.windows_collection.WindowsError("UNCONFIGURED", "Missing credentials")
             with patch.object(controller, "BASE", base), patch.object(
                     controller.host_wake, "relay_command", relay), patch.object(

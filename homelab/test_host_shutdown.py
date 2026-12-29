@@ -107,11 +107,23 @@ class TransportTests(unittest.TestCase):
         sd.windows_shutdown(t, {}, runner, probe)
         probe.assert_called_once()
         script = runner.call_args.args[2]
-        self.assertIn("Stop-Computer -ErrorAction Stop -Confirm:$false", script)
-        self.assertNotIn("-Force", script)
+        self.assertIn("shutdown.exe", script)
+        self.assertIn("$shutdownArgs = '/s /t 0'", script)
+        self.assertNotIn("$shutdownArgs += ' /f'", script)
         self.assertIn("$env:COMPUTERNAME -ine 'DESKTOP'", script)
         self.assertIn(MAC, script)
-        self.assertLess(script.index("BLOCKED_IDENTITY"), script.index("Stop-Computer"))
+        self.assertLess(script.index("BLOCKED_IDENTITY"), script.index("shutdown.exe"))
+
+    def test_windows_force_is_explicit_and_native_error_diagnostic(self):
+        t = {"key": "target:desktop", "name": "desktop", "command_timeout": 30}
+        probe = Mock(return_value=("DESKTOP", set()))
+        runner = Mock(return_value="SHUTDOWN_REQUESTED")
+        sd.windows_shutdown(t, {}, runner, probe, force=True)
+        self.assertIn("$shutdownArgs += ' /f'", runner.call_args.args[2])
+        runner.return_value = "SHUTDOWN_REJECTED exit=1191 win32=1191"
+        with self.assertRaisesRegex(ValueError, "1191.*other users are logged on"):
+            sd.windows_shutdown(t, {}, runner, probe)
+        self.assertNotIn("$shutdownArgs += ' /f'", runner.call_args.args[2])
 
     def test_windows_disconnected_and_guard_rejection(self):
         t = {"key": "target:desktop", "name": "desktop", "command_timeout": 30}
@@ -200,7 +212,7 @@ class ShutdownControllerTests(unittest.TestCase):
                 patch.object(self.ctrl, "power_guest_target", return_value=t), \
                 patch.object(sd, "windows_shutdown", side_effect=sd.UnverifiedShutdown("mock")) as call:
             self.assertEqual(self.ctrl.shutdown_guest(self.args, guest_config(), self.targets, {}, {}, {}), 0)
-        call.assert_called_once_with(t, {})
+        call.assert_called_once_with(t, {}, force=False)
         adapter.change.assert_not_called()
 
     def test_guest_protected_or_unobserved_dependent_blocks(self):
@@ -235,6 +247,48 @@ class ShutdownControllerTests(unittest.TestCase):
                 journal.write_text('{"status":"complete"}')
                 self.assertEqual(self.ctrl.shutdown_host(self.args, self.targets, {}), 0)
                 call.assert_called_once()
+
+
+    def test_physical_wait_handles_disconnect_and_requires_three_silent_samples(self):
+        from host_wait import Observation
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "config.yaml"
+            cfg.write_text(yaml.safe_dump(CFG))
+            self.args.host, self.args.via, self.args.config = HOST, None, cfg
+            self.args.wait, self.args.timeout = True, 30
+            network = Mock()
+            network.sample.side_effect = [Observation("reply", "open"),
+                                          *[Observation("silent", "silent")] * 3]
+            with patch.object(self.ctrl, "BASE", root), patch.object(
+                    self.ctrl.state_store, "load", return_value=({}, {}, {})), patch.object(
+                    self.ctrl.host_wait, "NetworkProbe", return_value=network), patch.object(
+                    self.ctrl.host_wait.time, "sleep"), patch.object(
+                    sd, "ssh_shutdown", side_effect=sd.UnverifiedShutdown("mock")) as call:
+                self.assertEqual(self.ctrl.shutdown_host(self.args, self.targets, {}), 0)
+                self.assertEqual(network.sample.call_count, 4)
+                call.assert_called_once()
+
+    def test_shutdown_wait_preflight_and_force_never_mutate_on_bad_policy(self):
+        from host_wait import Observation
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "config.yaml"
+            cfg.write_text(yaml.safe_dump(CFG))
+            self.args.host, self.args.via, self.args.config = HOST, None, cfg
+            self.args.wait, self.args.timeout = True, 30
+            network = Mock()
+            network.sample.return_value = Observation("unresolved", "unresolved")
+            with patch.object(self.ctrl, "BASE", root), patch.object(
+                    self.ctrl.state_store, "load", return_value=({}, {}, {})), patch.object(
+                    self.ctrl.host_wait, "NetworkProbe", return_value=network), patch.object(
+                    sd, "ssh_shutdown") as call:
+                with self.assertRaisesRegex(ValueError, "pre-shutdown"):
+                    self.ctrl.shutdown_host(self.args, self.targets, {})
+                self.args.force = True
+                with self.assertRaisesRegex(ValueError, "only for Windows"):
+                    self.ctrl.shutdown_host(self.args, self.targets, {})
+                call.assert_not_called()
 
 
 if __name__ == "__main__":

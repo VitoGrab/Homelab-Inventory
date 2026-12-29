@@ -39,7 +39,7 @@ hostname; no additional package or privilege is required. It must have an
 up IPv4 interface directly attached to the broadcast subnet. Specify
 `interface` if multiple attachments are present. Only UDP port 7 or 9 is
 accepted. The target's own authenticated collection transport is used only when
-explicitly requesting a post-send readiness check.
+explicitly requesting authenticated post-send readiness.
 
 See [Intel's Wake-on-LAN overview](https://www.intel.com/content/www/us/en/support/articles/000005793/ethernet-products.html)
 for hardware/firmware and power-state requirements. The UDP packet is sent
@@ -62,19 +62,37 @@ three datagrams, not that the host powered on. The host can be running or
 unreachable for other reasons; no prior power state is claimed. No OS
 connection, OS credentials or WinRM setup is needed for WOL.
 
-Optionally request a bounded authenticated readiness check **after** sending:
+Optionally wait for the host to answer over the network **after** sending:
 
 ```bash
-../.venv/bin/python collect-inventory.py wake-host --host desktop01 --wait
+../.venv/bin/python collect-inventory.py wake-host --host desktop01 --wait --timeout 120
 ```
 
-READY requires verified hostname and configured MAC. SENT_UNVERIFIED means
-the packet was transmitted but optional readiness failed or timed out,
-including missing SSH/WinRM credentials. The optional verification returns
-nonzero when it cannot establish identity, without undoing WOL. No
-automated shutdown is performed. Ordinary inventory collection can be
-run separately once ready. To explicitly shut down a collected host, see
-[manual graceful shutdown](HOST_SHUTDOWN.md).
+The wait prints progress, uses a monotonic deadline (default `wake.timeout`,
+180 seconds; override with `--timeout`, 1–600 seconds), and never
+requires OS credentials by default. Choose the evidence explicitly if
+needed:
+
+- `--wait` or `--wait --wait-for network`: an ICMP reply or connection to
+  the configured SSH/WinRM TCP port; result `REACHABLE`. An ICMP reply
+  does not imply the OS collector can log in yet.
+- `--wait --wait-for service`: the configured SSH/WinRM port is accepting
+  TCP connections; result `SERVICE_READY`. Recommended before a
+  separate collection command when ICMP comes up early.
+- `--wait --wait-for authenticated`: perform the existing SSH/WinRM
+  hostname/MAC identity probe, respecting configured per-command
+  timeouts and the total remaining deadline; result `READY`.
+
+ICMP uses the Linux controller's `ping` if available. A supported OS
+TCP port provides a fallback when ICMP is filtered or unavailable.
+The controller resolves only the configured target address and pins the
+resolved endpoints for the wait; DNS failure is not readiness. No
+network scan or automatic OS credential lookup is done by the default
+network/service modes. `SENT_UNVERIFIED` means the packet was transmitted
+but requested evidence was not established before the deadline or
+verification failed. It returns nonzero and does not undo WOL.
+Ordinary inventory collection remains separate. To explicitly shut down a
+collected host, see [manual graceful shutdown](HOST_SHUTDOWN.md).
 
 ## Next steps
 
@@ -87,5 +105,7 @@ storage/network availability and guest autostart.
 
 Offline tests simulate relay validation, exact packet bytes, global
 opt-in, hostname mismatch, sending without target credentials and optional readiness. Live packet delivery
-and physical wake have been confirmed by the operator on one Windows host;
-other hosts and post-wake collection/shutdown still require acceptance.
+and physical wake have been confirmed by the operator on a Windows
+workstation and a Proxmox node. The Proxmox wake/collection/shutdown cycle
+was confirmed. Windows collection after wake succeeded, but the original
+Windows readiness and shutdown paths require re-testing with this update.

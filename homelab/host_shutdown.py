@@ -9,6 +9,7 @@ import paramiko
 
 import guest_power
 import host_wake
+import host_wait
 import linux_collection
 import windows_collection
 
@@ -39,7 +40,7 @@ def physical_target(config, targets, name, via, registry, archive):
     if key in archive.get("devices", {}) or registry.get("devices", {}).get(key, {}).get("lifecycle") in guest_power.TERMINAL:
         raise ValueError("Retired or archived device")
     policy = target.get("shutdown", {})
-    if not isinstance(policy, dict) or set(policy) - {"enabled"} or policy.get("enabled") is not True:
+    if not isinstance(policy, dict) or set(policy) - {"enabled", "timeout"} or policy.get("enabled") is not True:
         raise ValueError("Physical shutdown requires target shutdown.enabled: true")
     transport = target.get("transport")
     if transport not in ("ssh", "winrm") or via not in (None, transport):
@@ -48,7 +49,8 @@ def physical_target(config, targets, name, via, registry, archive):
         raise ValueError("Proxmox host shutdown requires SSH")
     expected = target.get("expected_hostname") or target["name"]
     prevent_controller_shutdown(expected)
-    target = {**target, "key": key, "expected_hostname": expected}
+    target = {**target, "key": key, "expected_hostname": expected,
+              "shutdown_timeout": host_wait.timeout_value(policy.get("timeout"), 180)}
     # Reuse the explicitly verified wired MAC when a WOL policy exists.
     if "wake" in target:
         wake = target["wake"]
@@ -71,7 +73,7 @@ def expected_macs(target):
     return {host_wake.normalize_mac(m) for m in raw}
 
 
-def windows_shutdown(target, secrets, run=None, probe=None):
+def windows_shutdown(target, secrets, run=None, probe=None, force=False):
     """Authenticate first, and re-check identity inside the mutating PS script."""
     run = run or windows_collection.execute
     probe = probe or windows_collection.probe
@@ -102,11 +104,46 @@ if ($expectedMacs.Count -gt 0) {
         Write-Output 'BLOCKED_IDENTITY'; return
     }
 }
+# Invoke the local native shutdown executable through PowerShell. A zero
+# timeout is essential: nonzero Windows shutdown timeout implies /f.
+$shutdownArgs = '/s /t 0'
+""" + ("$shutdownArgs += ' /f'\n" if force else "") + r"""
+$process = $null
 try {
-    Stop-Computer -ErrorAction Stop -Confirm:$false
-    Write-Output 'SHUTDOWN_REQUESTED'
+    # Capture native streams without PowerShell turning stderr into PSRP
+    # error records (which would discard the diagnostic output).
+    $si = [System.Diagnostics.ProcessStartInfo]::new()
+    $si.FileName = [IO.Path]::Combine($env:SystemRoot, 'System32', 'shutdown.exe')
+    $si.Arguments = $shutdownArgs
+    $si.UseShellExecute = $false
+    $si.CreateNoWindow = $true
+    $si.RedirectStandardOutput = $true
+    $si.RedirectStandardError = $true
+    $process = [System.Diagnostics.Process]::new()
+    $process.StartInfo = $si
+    if (-not $process.Start()) {
+        Write-Output 'SHUTDOWN_NOT_EXECUTED'; return
+    }
+    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+    $stderrTask = $process.StandardError.ReadToEndAsync()
+    if (-not $process.WaitForExit(15000)) {
+        Write-Output 'SHUTDOWN_RESULT_UNKNOWN'; return
+    }
+    $code = $process.ExitCode
+    if ($code -eq 0) {
+        Write-Output 'SHUTDOWN_REQUESTED'
+    } else {
+        # Windows often includes a numeric system error at the end of its
+        # localized message. Export codes only, not text or session details.
+        $nativeText = $stdoutTask.Result + "`n" + $stderrTask.Result
+        $match = [regex]::Match($nativeText, '\((\d{1,5})\)\s*$')
+        $win32 = if ($match.Success) { $match.Groups[1].Value } else { $code }
+        Write-Output ("SHUTDOWN_REJECTED exit={0} win32={1}" -f $code, $win32)
+    }
 } catch {
-    Write-Output 'SHUTDOWN_REJECTED'
+    Write-Output 'SHUTDOWN_RESULT_UNKNOWN'
+} finally {
+    if ($null -ne $process) { $process.Dispose() }
 }
 """
     try:
@@ -116,8 +153,20 @@ try {
         if exc.status in ("AUTH_ERROR", "TLS_ERROR", "UNCONFIGURED", "CONFIG_ERROR"):
             raise
         raise UnverifiedShutdown("WinRM did not confirm the shutdown request") from None
-    if result in ("BLOCKED_IDENTITY", "BLOCKED_PRIVILEGE", "SHUTDOWN_REJECTED"):
+    if result in ("BLOCKED_IDENTITY", "BLOCKED_PRIVILEGE", "SHUTDOWN_REJECTED", "SHUTDOWN_NOT_EXECUTED"):
         raise ValueError(result)
+    rejected = re.fullmatch(r"SHUTDOWN_REJECTED exit=(-?\d{1,10}) win32=(-?\d{1,10})", result)
+    if rejected:
+        code = int(rejected[2])
+        hints = {
+            1191: "other users are logged on; use --force only after checking unsaved work",
+            5: "access denied; inspect the shutdown user right",
+            1314: "required shutdown privilege not held",
+            1115: "shutdown already in progress",
+            1190: "shutdown already scheduled",
+        }
+        detail = hints.get(code, "Windows rejected the request")
+        raise ValueError(f"SHUTDOWN_REJECTED (exit={rejected[1]}, Win32={code}): {detail}")
     if result != "SHUTDOWN_REQUESTED":
         raise UnverifiedShutdown("Unexpected WinRM shutdown response")
 

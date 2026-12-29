@@ -29,6 +29,7 @@ import tailscale_registry
 import sqlite3
 import guest_power
 import host_wake
+import host_wait
 import host_shutdown
 import proxmox_power
 import math
@@ -1211,7 +1212,7 @@ def refresh_guests(args, targets, secrets):
 
 
 
-def physical_wake_probe(target, secrets, mac, remaining=10):
+def physical_wake_probe(target, secrets, mac, remaining=30):
     """Distinguish unavailable from authentication/identity failure."""
     target = {**target, "key": "target:" + target["name"], "expected_macs": {mac},
               "connect_timeout": min(float(target["connect_timeout"]), remaining),
@@ -1254,6 +1255,14 @@ def wake_host(args, targets, secrets):
     if not plan["enabled"]:
         raise ValueError("host_wake.enabled or target wake policy is disabled")
     target = targets[args.host]
+    mode = getattr(args, "wait_for", None) or "network"
+    wait = getattr(args, "wait", False)
+    override = getattr(args, "timeout", None)
+    if not wait and (getattr(args, "wait_for", None) or override is not None):
+        raise ValueError("--wait-for and --timeout require --wait for wake")
+    timeout = host_wait.timeout_value(override, plan["timeout"])
+    if wait and mode in ("service", "authenticated") and target.get("transport") not in ("ssh", "winrm"):
+        raise ValueError("Selected wake readiness mode requires a configured SSH/WinRM transport")
     state_dir = BASE / "state"
     state_dir.mkdir(mode=0o700, exist_ok=True)
     with (state_dir / "collection.lock").open("a") as lock:
@@ -1263,27 +1272,35 @@ def wake_host(args, targets, secrets):
         info = host_wake.relay_command(plan, targets, secrets, open_discovery_ssh, run_command, send=True)
         print(f"{args.host}: MAGIC_PACKET_SENT — relay={plan['relay']}/{info['interface']}, "
               f"broadcast={plan['broadcast']}:{plan['port']}, MAC={plan['mac']}", flush=True)
-        if not getattr(args, "wait", False):
+        if not wait:
             print("Transmission complete; physical power state not verified")
             return 0
-        # Authenticated readiness is an optional post-send check, not a
-        # prerequisite for WOL. Requested verification has its own outcome.
-        if target.get("transport") not in ("ssh", "winrm"):
-            print(f"{args.host}: SENT_UNVERIFIED — no supported OS readiness transport")
-            return 1
-        def probe(remaining):
-            return physical_wake_probe(target, secrets, plan["mac"], min(remaining, 10))
+        # Default wait is credential-independent: ICMP reply or listening TCP
+        # service. Authenticated readiness remains explicit, with the full
+        # configured per-command timeout rather than a hard-coded 10 seconds.
         try:
-            with guest_power.bounded(plan["timeout"], "Host wake readiness"):
-                ready = host_wake.wait_ready(probe, plan["timeout"])
+            with guest_power.bounded(timeout, "Host wake readiness"):
+                if mode == "authenticated":
+                    def probe(remaining):
+                        return physical_wake_probe(target, secrets, plan["mac"], remaining)
+                    ready = host_wait.poll(probe, bool, timeout, f"{args.host}: WAITING_FOR_AUTHENTICATION")
+                else:
+                    network = host_wait.NetworkProbe(target)
+                    predicate = (lambda o: o.tcp == "open") if mode == "service" else (lambda o: o.reachable)
+                    ready = host_wait.poll(network.sample, predicate, timeout, f"{args.host}: WAITING_FOR_{mode.upper()}")
         except (windows_collection.WindowsError, ValueError, KeyError, paramiko.SSHException, OSError) as exc:
             detail = exc.status if isinstance(exc, windows_collection.WindowsError) else type(exc).__name__
-            print(f"{args.host}: SENT_UNVERIFIED — optional readiness check failed ({detail})")
+            print(f"{args.host}: SENT_UNVERIFIED — {mode} readiness failed ({detail})")
             return 1
         if not ready:
-            print(f"{args.host}: SENT_UNVERIFIED — target did not become ready before deadline")
+            print(f"{args.host}: SENT_UNVERIFIED — {mode} readiness deadline exceeded")
             return 1
-        print(f"{args.host}: READY — authenticated hostname and Ethernet MAC confirmed")
+        if mode == "authenticated":
+            print(f"{args.host}: READY — authenticated hostname and Ethernet MAC confirmed")
+        elif mode == "service":
+            print(f"{args.host}: SERVICE_READY — configured TCP port is listening; OS authentication not checked")
+        else:
+            print(f"{args.host}: REACHABLE — network response received; OS authentication not checked")
         return 0
 
 
@@ -1318,10 +1335,16 @@ def shutdown_guest(args, config, targets, secrets, registry, archive):
     if blocked:
         raise ValueError(f"{key}: running or unobserved dependents prevent shutdown: {', '.join(blocked)}")
     use_hypervisor = args.via == "hypervisor"
+    force = getattr(args, "force", False)
+    if force and use_hypervisor:
+        raise ValueError("--force is supported only for Windows OS shutdown, not the hypervisor")
+    timeout = host_wait.timeout_value(getattr(args, "timeout", None), settings["shutdown_timeout"])
     if not use_hypervisor:
         target = power_guest_target(key, guest, config, targets, registry, args.config, settings, secrets)
         if args.via not in (None, target["transport"]):
             raise ValueError("Guest OS shutdown requires its configured SSH or WinRM transport")
+        if force and target["transport"] != "winrm":
+            raise ValueError("--force is supported only for Windows OS shutdown")
     # Do not let new ownership/state or a dependent start go unnoticed between
     # resolution and dispatch. The PVE adapter also guards the target on-node.
     fresh = adapter.snapshot()
@@ -1330,12 +1353,13 @@ def shutdown_guest(args, config, targets, secrets, registry, archive):
     if any(dep not in fresh or fresh[dep]["state"] != "stopped" for dep in dependents):
         raise ValueError(f"{key}: dependent changed before shutdown")
     method = "hypervisor" if use_hypervisor else target["transport"]
-    print(f"{key}: SHUTDOWN_INTENT — {method} ({guest['node']}/{guest['kind']})", flush=True)
+    print(f"{key}: SHUTDOWN_INTENT — {method} ({guest['node']}/{guest['kind']})"
+          + ("; Windows applications may be forcibly closed" if force else ""), flush=True)
     try:
         if use_hypervisor:
-            adapter.change(guest, "stopped", settings["shutdown_timeout"])
+            adapter.change(guest, "stopped", timeout)
         elif method == "winrm":
-            host_shutdown.windows_shutdown(target, secrets)
+            host_shutdown.windows_shutdown(target, secrets, force=force)
         else:
             host_shutdown.ssh_shutdown(target, secrets, open_discovery_ssh, run_command)
     except host_shutdown.UnverifiedShutdown:
@@ -1349,8 +1373,8 @@ def shutdown_guest(args, config, targets, secrets, registry, archive):
             return 0
         raise exc
     try:
-        with guest_power.bounded(settings["shutdown_timeout"], "Guest shutdown verification"):
-            host_shutdown.confirm_guest_stopped(adapter, key, guest, settings["shutdown_timeout"])
+        with guest_power.bounded(timeout, "Guest shutdown verification"):
+            host_shutdown.confirm_guest_stopped(adapter, key, guest, timeout)
     except (OSError, ValueError, paramiko.SSHException) as exc:
         raise host_shutdown.UnverifiedShutdown("Could not confirm guest stopped; check hypervisor") from exc
     print(f"{key}: SHUTDOWN_CONFIRMED — stopped")
@@ -1372,12 +1396,48 @@ def shutdown_host(args, targets, secrets):
         if args.host not in targets and guest_power.GUEST_ID.fullmatch(args.host):
             return shutdown_guest(args, config, targets, secrets, registry, archive)
         target = host_shutdown.physical_target(config, targets, args.host, args.via, registry, archive)
-        print(f"{args.host}: SHUTDOWN_INTENT — {target['transport']}", flush=True)
-        if target["transport"] == "winrm":
-            host_shutdown.windows_shutdown(target, secrets)
-        else:
-            host_shutdown.ssh_shutdown(target, secrets, open_discovery_ssh, run_command)
-        print(f"{args.host}: SHUTDOWN_REQUESTED — graceful request acknowledged; physical power state not verified")
+        force = getattr(args, "force", False)
+        wait = getattr(args, "wait", False)
+        override = getattr(args, "timeout", None)
+        if force and target["transport"] != "winrm":
+            raise ValueError("--force is supported only for Windows OS shutdown")
+        if override is not None and not wait:
+            raise ValueError("--timeout requires --wait for physical shutdown")
+        timeout = host_wait.timeout_value(override, target["shutdown_timeout"])
+        network, baseline = None, None
+        if wait:
+            network = host_wait.NetworkProbe(target)
+            with guest_power.bounded(min(10, timeout), "Shutdown reachability preflight"):
+                baseline = network.sample(min(10, timeout))
+            if not baseline.reachable:
+                raise ValueError("Cannot establish pre-shutdown network reachability; no request sent")
+            print(f"{args.host}: BEFORE_SHUTDOWN — {baseline}", flush=True)
+        print(f"{args.host}: SHUTDOWN_INTENT — {target['transport']}"
+              + ("; Windows applications may be forcibly closed" if force else ""), flush=True)
+        acknowledged = True
+        try:
+            if target["transport"] == "winrm":
+                host_shutdown.windows_shutdown(target, secrets, force=force)
+            else:
+                host_shutdown.ssh_shutdown(target, secrets, open_discovery_ssh, run_command)
+        except host_shutdown.UnverifiedShutdown:
+            if not wait:
+                raise
+            acknowledged = False
+            print(f"{args.host}: request not acknowledged; checking network without retry", flush=True)
+        if acknowledged:
+            print(f"{args.host}: SHUTDOWN_REQUESTED — OS request acknowledged; physical power state not verified")
+        if not wait:
+            return 0
+        try:
+            with guest_power.bounded(timeout, "Host shutdown verification"):
+                stopped = host_wait.poll(network.sample, lambda o: o.offline_after(baseline), timeout,
+                                         f"{args.host}: WAITING_FOR_NETWORK_SILENCE", consecutive=3)
+        except (OSError, ValueError) as exc:
+            raise host_shutdown.UnverifiedShutdown("Network verification failed after shutdown request") from exc
+        if not stopped:
+            raise host_shutdown.UnverifiedShutdown("Network silence not established before deadline")
+        print(f"{args.host}: NETWORK_UNREACHABLE — three consecutive silent probes; physical power state not verified")
         return 0
 
 
@@ -1586,12 +1646,18 @@ def main():
     power.set_defaults(tailscale=True)
     wake = sub.add_parser("wake-host", help="Send a Wake-on-LAN packet to an explicitly configured physical host")
     wake.add_argument("--host", required=True, help="Exact direct physical target key")
-    wake.add_argument("--wait", action="store_true", help="After sending, optionally verify authenticated SSH/WinRM readiness")
+    wake.add_argument("--wait", action="store_true", help="Wait for network reachability after sending WOL")
+    wake.add_argument("--wait-for", choices=("network", "service", "authenticated"),
+                      help="Readiness evidence with --wait: network (default), TCP service, or authenticated OS identity")
+    wake.add_argument("--timeout", type=float, help="Override wake readiness timeout (1–600 seconds)")
     wake.add_argument("--apply", action="store_true", help=argparse.SUPPRESS)  # legacy CLI compatibility
     shutdown = sub.add_parser("shutdown-host", help="Gracefully shut down one explicitly authorized host or Proxmox guest")
     shutdown.add_argument("--host", required=True, help="Exact direct physical target key or scoped Proxmox guest ID")
     shutdown.add_argument("--via", choices=("ssh", "winrm", "hypervisor"),
                           help="Use configured OS transport (default), or explicitly select Proxmox guest shutdown")
+    shutdown.add_argument("--wait", action="store_true", help="For physical targets, wait for sustained network silence; guests always use PVE status")
+    shutdown.add_argument("--timeout", type=float, help="Override shutdown verification timeout (1–600 seconds)")
+    shutdown.add_argument("--force", action="store_true", help="Windows OS shutdown only: explicitly allow forced application closure; unsaved work may be lost")
     config_scan = sub.add_parser("collect-config", help="Collect selected local configuration and package drift")
     config_scan.add_argument("--host")
     config_scan.add_argument("--include-guests", action="store_true", help="Include cached, managed running Linux guests")

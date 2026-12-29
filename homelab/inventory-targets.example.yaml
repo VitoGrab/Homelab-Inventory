@@ -67,6 +67,7 @@ targets:
       # ca_cert: winrm-ca.pem
     # shutdown:
     #   enabled: true  # explicit manual WinRM shutdown
+    #   timeout: 180  # optional post-shutdown network wait
     # Optional physical wake pilot (only configure verified values):
     # wake:
     #   method: wol
@@ -74,6 +75,7 @@ targets:
     #   broadcast: 192.0.2.255
     #   relay: local  # or another enabled SSH host on the target LAN
     #   interface: vmbr0  # optional, required if broadcast attachment is ambiguous
+    #   timeout: 180  # optional post-wake readiness deadline
 
 # Guest keys are <hypervisor scope>:<VMID> for Proxmox.
 # Use managed only for guests explicitly approved for internal collection.
