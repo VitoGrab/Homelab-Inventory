@@ -29,6 +29,7 @@ import tailscale_registry
 import sqlite3
 import guest_power
 import host_wake
+import host_shutdown
 import proxmox_power
 import math
 import subprocess
@@ -1287,6 +1288,100 @@ def wake_host(args, targets, secrets):
 
 
 
+def shutdown_guest(args, config, targets, secrets, registry, archive):
+    """Stop one explicitly selected PVE guest; never restore or stop dependents."""
+    key = args.host
+    settings, policies, _, dependencies = guest_power.topology(config)
+    if not guest_power.authorized(key, config, policies, registry, archive, "interrupt"):
+        raise ValueError(f"{key}: guest policy forbids shutdown")
+    dependents = host_shutdown.reverse_dependents(key, dependencies)
+    scopes = {k.split(":")[0] for k in {key, *dependents}}
+    selected = {name: target for name, target in targets.items()
+                if target.get("platform") == "proxmox" and target.get("scope") in scopes}
+    eligible_scopes = {t["scope"] for t in selected.values()
+                       if t.get("enabled") and t.get("transport") == "ssh"}
+    if not scopes.issubset(eligible_scopes):
+        raise ValueError("Selected guest or declared dependent has no enabled Proxmox scope")
+    adapter = proxmox_power.ProxmoxPower(selected, secrets, open_discovery_ssh,
+                                         run_command, settings["probe_timeout"])
+    live = adapter.snapshot()
+    guest = live.get(key)
+    if not guest or not guest.get("fingerprint"):
+        raise ValueError(f"{key}: live guest ownership or configuration unobserved")
+    host_shutdown.prevent_controller_shutdown(guest.get("name"), config.get("guests", {}).get(key, {}).get("name"))
+    if guest["state"] == "stopped":
+        print(f"{key}: ALREADY_STOPPED — hypervisor confirmed")
+        return 0
+    if guest["state"] != "running":
+        raise ValueError(f"{key}: locked, HA-managed, pending or unknown guest state")
+    blocked = [dep for dep in sorted(dependents) if dep not in live or live[dep]["state"] != "stopped"]
+    if blocked:
+        raise ValueError(f"{key}: running or unobserved dependents prevent shutdown: {', '.join(blocked)}")
+    use_hypervisor = args.via == "hypervisor"
+    if not use_hypervisor:
+        target = power_guest_target(key, guest, config, targets, registry, args.config, settings, secrets)
+        if args.via not in (None, target["transport"]):
+            raise ValueError("Guest OS shutdown requires its configured SSH or WinRM transport")
+    # Do not let new ownership/state or a dependent start go unnoticed between
+    # resolution and dispatch. The PVE adapter also guards the target on-node.
+    fresh = adapter.snapshot()
+    if key not in fresh or not guest_power.same_state(guest, fresh[key]):
+        raise ValueError(f"{key}: guest changed before shutdown")
+    if any(dep not in fresh or fresh[dep]["state"] != "stopped" for dep in dependents):
+        raise ValueError(f"{key}: dependent changed before shutdown")
+    method = "hypervisor" if use_hypervisor else target["transport"]
+    print(f"{key}: SHUTDOWN_INTENT — {method} ({guest['node']}/{guest['kind']})", flush=True)
+    try:
+        if use_hypervisor:
+            adapter.change(guest, "stopped", settings["shutdown_timeout"])
+        elif method == "winrm":
+            host_shutdown.windows_shutdown(target, secrets)
+        else:
+            host_shutdown.ssh_shutdown(target, secrets, open_discovery_ssh, run_command)
+    except host_shutdown.UnverifiedShutdown:
+        print(f"{key}: request not acknowledged; checking hypervisor without retry", flush=True)
+    except (OSError, paramiko.SSHException, ValueError) as exc:
+        # Guard rejection or ambiguous delivery; one read can establish that
+        # the guest stopped, but never resend an unacknowledged power command.
+        after = adapter.snapshot().get(key)
+        if after and guest_power.same_identity(guest, after) and after["state"] == "stopped":
+            print(f"{key}: SHUTDOWN_CONFIRMED — stopped")
+            return 0
+        raise exc
+    try:
+        with guest_power.bounded(settings["shutdown_timeout"], "Guest shutdown verification"):
+            host_shutdown.confirm_guest_stopped(adapter, key, guest, settings["shutdown_timeout"])
+    except (OSError, ValueError, paramiko.SSHException) as exc:
+        raise host_shutdown.UnverifiedShutdown("Could not confirm guest stopped; check hypervisor") from exc
+    print(f"{key}: SHUTDOWN_CONFIRMED — stopped")
+    return 0
+
+
+def shutdown_host(args, targets, secrets):
+    """Independent, explicit manual shutdown; no automated power restoration."""
+    config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+    host_shutdown.enabled(config)
+    state_dir = BASE / "state"
+    state_dir.mkdir(mode=0o700, exist_ok=True)
+    with (state_dir / "collection.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        journal_path = state_dir / "guest-power-journal.json"
+        if journal_path.exists() and json.loads(journal_path.read_text(encoding="utf-8")).get("status") != "complete":
+            raise ValueError("Unfinished guest power journal; reconcile before shutdown")
+        _, registry, archive = state_store.load(state_dir)
+        if args.host not in targets and guest_power.GUEST_ID.fullmatch(args.host):
+            return shutdown_guest(args, config, targets, secrets, registry, archive)
+        target = host_shutdown.physical_target(config, targets, args.host, args.via, registry, archive)
+        print(f"{args.host}: SHUTDOWN_INTENT — {target['transport']}", flush=True)
+        if target["transport"] == "winrm":
+            host_shutdown.windows_shutdown(target, secrets)
+        else:
+            host_shutdown.ssh_shutdown(target, secrets, open_discovery_ssh, run_command)
+        print(f"{args.host}: SHUTDOWN_REQUESTED — graceful request acknowledged; physical power state not verified")
+        return 0
+
+
+
 def collect_config(args, targets, secrets):
     """Collect selected host configurations without modifying the device registry."""
     config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
@@ -1493,6 +1588,10 @@ def main():
     wake.add_argument("--host", required=True, help="Exact direct physical target key")
     wake.add_argument("--wait", action="store_true", help="After sending, optionally verify authenticated SSH/WinRM readiness")
     wake.add_argument("--apply", action="store_true", help=argparse.SUPPRESS)  # legacy CLI compatibility
+    shutdown = sub.add_parser("shutdown-host", help="Gracefully shut down one explicitly authorized host or Proxmox guest")
+    shutdown.add_argument("--host", required=True, help="Exact direct physical target key or scoped Proxmox guest ID")
+    shutdown.add_argument("--via", choices=("ssh", "winrm", "hypervisor"),
+                          help="Use configured OS transport (default), or explicitly select Proxmox guest shutdown")
     config_scan = sub.add_parser("collect-config", help="Collect selected local configuration and package drift")
     config_scan.add_argument("--host")
     config_scan.add_argument("--include-guests", action="store_true", help="Include cached, managed running Linux guests")
@@ -1560,7 +1659,7 @@ def main():
             return 1
     try:
         targets = load_config(args.config)
-        if getattr(args, "host", None) and args.action not in ("collect-linux", "collect-config", "collect-windows", "winrm-check", "refresh-guests", "wake-host"):
+        if getattr(args, "host", None) and args.action not in ("collect-linux", "collect-config", "collect-windows", "winrm-check", "refresh-guests", "wake-host", "shutdown-host"):
             if args.host not in targets:
                 parser.error("Unknown target: " + args.host)
             targets = {args.host: targets[args.host]}
@@ -1579,6 +1678,17 @@ def main():
                 windows_collection.WindowsError, subprocess.SubprocessError) as exc:
             detail = str(exc) if type(exc) is ValueError or isinstance(exc, windows_collection.WindowsError) else type(exc).__name__
             print(f"Host wake: ERROR — {detail}", file=sys.stderr)
+            return 1
+    if args.action == "shutdown-host":
+        try:
+            return shutdown_host(args, targets, secrets)
+        except host_shutdown.UnverifiedShutdown as exc:
+            print(f"{args.host}: SHUTDOWN_UNVERIFIED — {exc}; inspect the target before retrying", file=sys.stderr)
+            return 1
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, yaml.YAMLError,
+                paramiko.SSHException, windows_collection.WindowsError, subprocess.SubprocessError) as exc:
+            detail = str(exc) if type(exc) is ValueError or isinstance(exc, windows_collection.WindowsError) else type(exc).__name__
+            print(f"Host shutdown: ERROR — {detail}", file=sys.stderr)
             return 1
     if args.action == "refresh-guests":
         try:

@@ -98,11 +98,12 @@ updated submodule pointer in the parent repository.
 - `homelab/homelab-inventory-windows.ps1`: PowerShell collector for Windows desktops, servers, and Hyper-V hosts/guests.
 - [Remote Windows collection](homelab/WINDOWS.md) over WinRM (Stage 7 completed; LAN and Tailnet validated).
 - [Physical host wake pilot](homelab/HOST_WAKE.md) — explicit LAN-local Wake-on-LAN through a local or verified SSH relay.
+- [Manual graceful shutdown](homelab/HOST_SHUTDOWN.md) — opt-in SSH/WinRM and Proxmox guest shutdown.
 - [Controlled guest refresh](homelab/GUEST_POWER.md) (Stage 7b; opt-in Proxmox QEMU/LXC power workflow, live acceptance pending).
 - [Deterministic report normalization](homelab/AUTOMATION.md#report-normalization) for controller-published YAML and Tailscale JSON reports.
 - `homelab/HOST_NOTES_TEMPLATE.md`: Manual context for each host: ownership, role, dependencies, backups, limitations, and decisions.
 
-Ordinary collectors install no additional packages, restart no services and change no infrastructure settings. The separately opted-in guest refresh and physical wake commands have explicit power-management behavior.
+Ordinary collectors install no additional packages, restart no services and change no infrastructure settings. The separately opted-in guest refresh and physical wake/shutdown commands have explicit power-management behavior.
 
 ## Where to run the collectors
 

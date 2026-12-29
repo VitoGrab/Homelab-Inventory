@@ -277,6 +277,10 @@ Design requirements:
 - Keep private network metadata, credentials and raw responses out of the
   public repository. No administrative API or OAuth credentials are required.
 
+An independent [manual physical wake](HOST_WAKE.md) and [graceful shutdown](HOST_SHUTDOWN.md)
+workflow supports explicit wake, collection and shutdown testing without
+automatically changing the power state of ordinary collection targets.
+
 ### Controlled refresh of stopped VMs and LXCs (Stage 7b, implemented; acceptance pending)
 
 The separate `refresh-guests` action previews a live, scoped Proxmox power plan

@@ -21,6 +21,8 @@ targets:
     platform: proxmox
     scope: lab-pve
     # include_qemu_args: true  # raw qm config args; private reports only, may contain secrets
+    # shutdown:
+    #   enabled: true  # explicit manual shutdown; requires stopped guests and safe quorum
     # collect_config: false  # optional opt-out from collect-config
     # config_collection_timeout: 240
 
@@ -63,6 +65,8 @@ targets:
       scheme: https
       account: local
       # ca_cert: winrm-ca.pem
+    # shutdown:
+    #   enabled: true  # explicit manual WinRM shutdown
     # Optional physical wake pilot (only configure verified values):
     # wake:
     #   method: wol
@@ -112,6 +116,10 @@ guests:
 
 # Manual physical-host Wake-on-LAN pilot; no scheduled or automatic wakes.
 host_wake:
+  enabled: false
+
+# Separate explicit manual shutdown action (see HOST_SHUTDOWN.md).
+host_shutdown:
   enabled: false
 
 # Stage 7b is disabled by default; preview is read-only, apply requires opt-in.

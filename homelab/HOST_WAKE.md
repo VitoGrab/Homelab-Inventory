@@ -73,7 +73,8 @@ the packet was transmitted but optional readiness failed or timed out,
 including missing SSH/WinRM credentials. The optional verification returns
 nonzero when it cannot establish identity, without undoing WOL. No
 automated shutdown is performed. Ordinary inventory collection can be
-run separately once ready.
+run separately once ready. To explicitly shut down a collected host, see
+[manual graceful shutdown](HOST_SHUTDOWN.md).
 
 ## Next steps
 
@@ -86,4 +87,5 @@ storage/network availability and guest autostart.
 
 Offline tests simulate relay validation, exact packet bytes, global
 opt-in, hostname mismatch, sending without target credentials and optional readiness. Live packet delivery
-and wake have not yet been validated.
+and physical wake have been confirmed by the operator on one Windows host;
+other hosts and post-wake collection/shutdown still require acceptance.
