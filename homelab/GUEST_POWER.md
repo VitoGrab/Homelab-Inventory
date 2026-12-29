@@ -299,5 +299,8 @@ Required operator acceptance before enabling scheduled use:
 6. Review journal and report diffs; only after live success consider Stage
    8/9. No notification or automatic scheduling is installed. Physical host power-on is separately documented in [HOST_WAKE.md](HOST_WAKE.md).
 
-Status: implementation and simulated tests complete; live deployment
-acceptance remains pending.
+Status: implementation and 199 simulated/regression tests complete. The
+operator accepted manual physical-host and guest lifecycle operation on the
+initial two test nodes. Scheduled use remains gated by the applicable live
+checklist, including complex resource/dependency interruption and further
+provider/placement validation. Nested orchestration is planned for Stage 9.

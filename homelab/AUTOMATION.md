@@ -158,9 +158,9 @@ follows:
 2. Remote Windows collection exclusively through WinRM (Stage 7, completed; LAN and Tailnet validated).
 3. Deterministic inventory report normalization (completed follow-up to Stage 7).
    See [report normalization](#report-normalization).
-4. Controlled refresh of stopped VMs and LXCs (Stage 7b, implemented; live deployment acceptance pending).
+4. Controlled refresh of stopped VMs and LXCs (Stage 7b, accepted for manual use on the tested nodes).
 5. Notifications (Stage 8).
-6. Scheduled collection and systemd timers (Stage 9).
+6. Scheduled collection and systemd timers (Stage 9), including dependency-aware nested virtualization traversal.
 
 Stage 5d (generic Kept collector) is implemented. Stage 5c established a separate tooling repository with generic examples and
 no private deployment history. Operators can use external configuration files;
@@ -281,7 +281,7 @@ An independent [manual physical wake](HOST_WAKE.md) and [graceful shutdown](HOST
 workflow supports explicit wake, collection and shutdown testing without
 automatically changing the power state of ordinary collection targets.
 
-### Controlled refresh of stopped VMs and LXCs (Stage 7b, implemented; acceptance pending)
+### Controlled refresh of stopped VMs and LXCs (Stage 7b, accepted for manual use)
 
 The separate `refresh-guests` action previews a live, scoped Proxmox power plan
 for missing or stale managed guest inventory. The global opt-in defaults off;
@@ -295,6 +295,51 @@ See [controlled guest refresh](GUEST_POWER.md) for policy, recovery commands,
 limitations and the required live deployment acceptance checklist. No
 scheduling, notification, hard power-off or guest configuration changes are
 implemented in this stage. Unraid and TrueNAS power management is unsupported.
+
+Operator acceptance: the manual physical wake/collection/graceful shutdown
+cycle and read-only and applied guest refresh were confirmed in the pilot
+deployment. Complex resource/dependency interruption on an additional offline
+node and the new replicated cluster configuration view are not separately
+live-validated. Keep scheduled power management disabled until the relevant
+release-gate cases are verified.
+
+### Dependency-aware automated collection (Stage 9, planned)
+
+Inventory orchestration must account for nested hypervisors and storage
+hosts capable of hosting child VMs/LXCs (and other supported workloads).
+A parent may itself be a guest on another hypervisor, or may reside at a
+deeper nesting level. Do not assume that a single discovery pass over
+physical hosts captures the entire deployment.
+
+- Use explicit `parent_guest` relationships and scoped stable identities;
+  validate the containment graph, reject cycles and ambiguous ownership,
+  and deduplicate devices exposed both as a target and a guest.
+- At each level, only discover/collect a nested host after its parent is
+  reachable and authenticated. If a parent is off, use an explicitly
+  authorized power path, check readiness, and repeat discovery while the
+  parent is online. Discover newly reachable child scopes without assuming
+  that an absent child is stopped or that it exists at all.
+- Run eligible child collection while the parent remains available. Process
+  descendants before restoring a temporarily started parent. Never shut
+  down a parent with running protected/unobserved children, unresolved
+  dependencies or an incomplete child recovery journal. Preserve original
+  states at every level, including parents that were already running.
+- Keep separate scope/resource/quorum checks per hypervisor; propagate
+  dependency, timeout and failure information through the containment graph.
+  Journal and safely restore confirmed changes in reverse dependency order.
+- Use only explicitly supported provider operations. Nested Proxmox can use
+  the Proxmox adapter when its prerequisites are met; TrueNAS/Unraid child
+  discovery and read-only collection do not imply support for child power
+  control. Unsupported or unauthorized children must be reported, not forced.
+- Stage 8 notifications and Stage 9 run summaries must distinguish skipped,
+  blocked, failed, unobserved, collected, restored and manual-recovery cases
+  at every level. Establish bounded traversal and per-run locks, timeouts,
+  protected workload policies and tests for partial failures before enabling
+  unattended scheduling.
+
+This is a future orchestration requirement, not a feature implemented by
+Stage 7b. No scheduler, automatic push, or cross-provider power control is
+enabled by documenting it.
 
 ## Router topology and guarded discovery (Stage 3a)
 
