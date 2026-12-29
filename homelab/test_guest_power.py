@@ -341,7 +341,7 @@ class AdapterTests(unittest.TestCase):
         adapter = pve.ProxmoxPower(targets, {}, Mock(), Mock())
         nodes = [{"node": node, "status": "online"} for node in targets]
         placements = [{"node": "pve-a", "vmid": 100, "kind": "qemu"}]
-        data = {"nodes": nodes, "placements": placements, "ha": [], "maps": {"pci": [], "usb": []},
+        data = {"nodes": nodes, "quorate": True, "placements": placements, "ha": [], "maps": {"pci": [], "usb": []},
                 "pci": {}, "usb": {}, "guests": []}
         first = {**data, "node": "pve-a", "guests": [
             {"vmid": 100, "kind": "qemu", "name": "a", "status": "stopped",
@@ -360,6 +360,40 @@ class AdapterTests(unittest.TestCase):
         adapter.command = Mock(return_value=(0, json.dumps(first)))
         with self.assertRaisesRegex(ValueError, "incomplete or offline"):
             adapter.snapshot()
+
+    def test_node_limited_offline_peer_and_quorum(self):
+        targets = {node: {"platform": "proxmox", "enabled": True, "transport": "ssh", "scope": "lab"}
+                   for node in ("pve-a", "pve-b", "pve-c")}
+        adapter = pve.ProxmoxPower(targets, {}, Mock(), Mock(), node_limit="pve-a")
+        row = {"vmid": 100, "kind": "qemu", "name": "a", "status": "stopped",
+               "current": {}, "pending": {}}
+        data = {"node": "pve-a", "quorate": True,
+                "nodes": [{"node": "pve-a", "status": "online"}, {"node": "pve-b", "status": "online"},
+                          {"node": "pve-c", "status": "offline"}],
+                "placements": [{"vmid": 100, "node": "pve-a", "kind": "qemu"},
+                               {"vmid": 101, "node": "pve-c", "kind": "qemu"}],
+                "ha": [], "maps": {"pci": [], "usb": []}, "pci": {}, "usb": {}, "guests": [row]}
+        adapter.command = Mock(return_value=(0, json.dumps(data)))
+        live = adapter.snapshot()
+        self.assertEqual(adapter.command.call_count, 1)
+        self.assertEqual(live[A]["state"], "stopped")
+        self.assertEqual(live[B]["state"], "unknown")
+        self.assertEqual(live[B]["node"], "pve-c")
+        with self.assertRaisesRegex(ValueError, "another node"):
+            adapter.change(live[B], "running", 15)
+        cfg = config()
+        steps, blocked = plan(live, [A], cfg, no_interrupt=True)
+        self.assertFalse(blocked)
+        self.assertEqual(actions(steps), [(A, "running"), (A, "collect"), (A, "stopped")])
+        cfg["guest_power"]["exclusive_groups"] = {"shared": [A, B]}
+        steps, blocked = plan(live, [A], cfg, no_interrupt=True)
+        self.assertFalse(steps)
+        self.assertIn(A, blocked)
+        data["quorate"] = False
+        adapter.command = Mock(return_value=(0, json.dumps(data)))
+        with self.assertRaisesRegex(ValueError, "quorum"):
+            adapter.snapshot()
+
 
 
 class CLIIntegrationTests(unittest.TestCase):

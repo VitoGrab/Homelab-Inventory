@@ -28,6 +28,7 @@ import tailscale_collection
 import tailscale_registry
 import sqlite3
 import guest_power
+import host_wake
 import proxmox_power
 import math
 import subprocess
@@ -1019,8 +1020,12 @@ def refresh_guests(args, targets, secrets):
         raise ValueError("guest_power.enabled is false; no power mutations permitted")
     if args.host and not guest_power.GUEST_ID.fullmatch(args.host):
         raise ValueError("Use exact scoped Proxmox guest ID (<scope>:<VMID>)")
-    if (args.recover or args.acknowledge) and (args.host or args.scope):
-        raise ValueError("Recovery uses the journal's scopes; omit --host and --scope")
+    node_limit = getattr(args, "node", None)
+    include_fresh = getattr(args, "include_fresh", False)
+    if include_fresh and (not args.host or args.recover or args.acknowledge):
+        raise ValueError("--include-fresh requires one exact --host and no recovery action")
+    if (args.recover or args.acknowledge) and (args.host or args.scope or node_limit):
+        raise ValueError("Recovery uses the journal's scopes/node; omit selectors")
     if args.acknowledge and not args.apply:
         raise ValueError("Manual restoration acknowledgement requires --apply")
     if args.host and args.scope and args.host.split(":")[0] != args.scope:
@@ -1041,6 +1046,15 @@ def refresh_guests(args, targets, secrets):
                       if t.get("platform") == "proxmox" and t.get("enabled") and t.get("transport") == "ssh"}
         if incomplete:
             scopes = {k.split(":")[0] for k in existing["original"]}
+            node_limit = existing.get("node_limit")
+        elif node_limit:
+            node = targets.get(node_limit, {})
+            if node.get("platform") != "proxmox" or not node.get("enabled") or node.get("transport") != "ssh":
+                raise ValueError("Selected node is not an enabled Proxmox SSH target")
+            scopes = {node["scope"]}
+            if (args.scope and args.scope != node["scope"]
+                    or args.host and args.host.split(":")[0] != node["scope"]):
+                raise ValueError("Node and scope/host selectors disagree")
         elif args.host or args.scope:
             scopes = {args.scope or args.host.split(":")[0]}
         else:
@@ -1057,13 +1071,15 @@ def refresh_guests(args, targets, secrets):
             if expanded == scopes:
                 break
             scopes = expanded
+        if node_limit and len(scopes) != 1:
+            raise ValueError("Node-limited mode cannot verify declared cross-scope dependencies/resources")
         if not scopes or not scopes.issubset(all_scopes):
             raise ValueError("One or more declared Proxmox scopes have no enabled SSH target")
         groups = {k: v for k, v in groups.items() if any(x.split(":")[0] in scopes for x in v)}
         dependencies = {k: v for k, v in dependencies.items() if k.split(":")[0] in scopes}
         adapter = proxmox_power.ProxmoxPower(
             {k: t for k, t in targets.items() if t.get("scope") in scopes}, secrets,
-            open_discovery_ssh, run_command, settings["probe_timeout"])
+            open_discovery_ssh, run_command, settings["probe_timeout"], node_limit)
 
         def registry_loader():
             _, registry, archive = state_store.load(state_dir)
@@ -1087,6 +1103,9 @@ def refresh_guests(args, targets, secrets):
         workflow = guest_power.PowerRun(journal_path, adapter, config, settings, policies, groups,
                                         dependencies, registry_loader, collector, readiness)
         live = workflow.snapshot()
+        no_interruptions = args.no_interruptions or bool(node_limit)
+        if node_limit:
+            print(f"Node-limited mode: {node_limit}; other nodes remain unobserved; interruptions forbidden")
         registry, archive = registry_loader()
         if incomplete:
             workflow.load()
@@ -1112,6 +1131,10 @@ def refresh_guests(args, targets, secrets):
                     and (args.scope is None or k.split(":")[0] == args.scope)]
         if args.host and args.host not in selected:
             raise ValueError("Selected guest is not explicitly configured")
+        if node_limit:
+            if args.host and (args.host not in live or live[args.host]["node"] != node_limit):
+                raise ValueError("Selected guest is not confirmed on the selected node")
+            selected = [k for k in selected if k in live and live[k]["node"] == node_limit]
         for key in sorted(selected):
             if not guest_power.authorized(key, config, policies, registry, archive, "start"):
                 print(f"{key}: SKIPPED — automatic start excluded")
@@ -1122,7 +1145,7 @@ def refresh_guests(args, targets, secrets):
             if live[key]["state"] == "running":
                 print(f"{key}: SKIPPED — already running; use ordinary collection")
                 continue
-            if not guest_power.stale(key, config, policies, settings, registry, root, index=report_index):
+            if not include_fresh and not guest_power.stale(key, config, policies, settings, registry, root, index=report_index):
                 print(f"{key}: SKIPPED — successful report is fresh")
                 continue
             try:
@@ -1148,7 +1171,11 @@ def refresh_guests(args, targets, secrets):
                 preblocked[key] = f"Dependency configuration: {exc}"
                 candidates.remove(key)
         steps, blocked = guest_power.build_plan(live, candidates, config, policies, groups, dependencies,
-                                               registry, archive, args.no_interruptions)
+                                               registry, archive, no_interruptions)
+        if include_fresh:
+            for step in steps:
+                if step["action"] == "collect":
+                    step["reason"] = "explicit single-guest refresh (freshness override)"
         for key, why in sorted({**preblocked, **blocked}.items()):
             print(f"{key}: BLOCKED — {why}")
         print("Guest power plan:")
@@ -1171,8 +1198,89 @@ def refresh_guests(args, targets, secrets):
             history = state_dir / "guest-power-history"
             history.mkdir(mode=0o700, exist_ok=True)
             guest_power.durable_json(history / f"{time.time_ns()}.json", existing)
-        ok = workflow.execute(steps, live, args.no_interruptions)
+        ok = workflow.execute(steps, live, no_interruptions)
         return int(not ok or bool(preblocked or blocked))
+
+
+
+def physical_wake_probe(target, secrets, mac, remaining=10):
+    """Distinguish unavailable from authentication/identity failure."""
+    target = {**target, "key": "target:" + target["name"], "expected_macs": {mac},
+              "connect_timeout": min(float(target["connect_timeout"]), remaining),
+              "command_timeout": min(float(target["command_timeout"]), remaining)}
+    if target["transport"] == "winrm":
+        try:
+            windows_collection.probe(target, secrets)
+            return True
+        except windows_collection.WindowsError as exc:
+            if exc.status in ("TIMEOUT", "UNREACHABLE"):
+                return False
+            raise
+    try:
+        client = open_discovery_ssh(target, secrets)
+        try:
+            rc, name = run_command(client, "hostname -s", target["command_timeout"])
+            expected = target.get("expected_hostname") or target["name"]
+            if rc or name.casefold() != expected.casefold():
+                raise ValueError("Wake target hostname mismatch")
+            rc, links = run_command(client, "ip -j link show", target["command_timeout"])
+            if rc:
+                raise ValueError("Wake target network identity unavailable")
+            macs = {m["address"].upper() for m in json.loads(links)
+                    if m.get("link_type") == "ether" and proxmox_power.MAC.fullmatch(m.get("address", ""))}
+            if mac not in macs:
+                raise ValueError("Wake target Ethernet MAC mismatch")
+            return True
+        finally:
+            client.close()
+    except (paramiko.BadHostKeyException, paramiko.AuthenticationException):
+        raise
+    except (paramiko.ssh_exception.NoValidConnectionsError, OSError, TimeoutError):
+        return False
+
+
+def wake_host(args, targets, secrets):
+    """Explicit physical wake pilot; never power off or combine with guest refresh."""
+    config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+    plan = host_wake.settings(config, targets, args.host)
+    if args.apply and not plan["enabled"]:
+        raise ValueError("host_wake.enabled or target wake policy is disabled")
+    target = targets[args.host]
+    # Check credentials/config before dispatch; do not send a wake packet on
+    # authentication or verified identity errors.
+    if target["transport"] == "winrm":
+        windows_collection.connection_options({**target, "key": "target:" + target["name"]}, secrets)
+    elif not secrets.get(target["credentials"] + "_USERNAME") or not secrets.get(target["credentials"] + "_PASSWORD"):
+        raise ValueError("Missing wake target SSH credentials")
+    state_dir = BASE / "state"
+    state_dir.mkdir(mode=0o700, exist_ok=True)
+    with (state_dir / "collection.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        info = host_wake.relay_command(plan, targets, secrets, open_discovery_ssh, run_command)
+        print(f"{args.host}: WOL relay={plan['relay']}/{info['interface']}, "
+              f"broadcast={plan['broadcast']}:{plan['port']}, MAC={plan['mac']}")
+        if not args.apply:
+            print("Preview only; no magic packet sent")
+            if not plan["enabled"]:
+                print("Physical wake is disabled in configuration")
+            return 0
+        def probe(remaining):
+            return physical_wake_probe(target, secrets, plan["mac"], min(remaining, 10))
+        if probe(10):
+            print(f"{args.host}: ALREADY_READY — authenticated target identity verified")
+            return 0
+        host_wake.relay_command(plan, targets, secrets, open_discovery_ssh, run_command, send=True)
+        print(f"{args.host}: MAGIC_PACKET_SENT — waiting for authenticated readiness", flush=True)
+        try:
+            with guest_power.bounded(plan["timeout"], "Host wake readiness"):
+                ready = host_wake.wait_ready(probe, plan["timeout"])
+        except TimeoutError:
+            ready = False
+        if not ready:
+            print(f"{args.host}: SENT_UNVERIFIED — target did not become ready before deadline")
+            return 1
+        print(f"{args.host}: READY — authenticated hostname and Ethernet MAC confirmed")
+        return 0
 
 
 
@@ -1368,7 +1476,9 @@ def main():
     power = sub.add_parser("refresh-guests", help="Preview or apply opt-in temporary Proxmox guest refresh")
     power.add_argument("--host", help="Exact scoped guest ID")
     power.add_argument("--scope", help="Limit to one Proxmox cluster/standalone scope")
+    power.add_argument("--node", help="Limit power actions to one quorate online Proxmox node; no interruptions")
     power.add_argument("--apply", action="store_true", help="Execute power plan (requires global opt-in)")
+    power.add_argument("--include-fresh", action="store_true", help="Override freshness for one explicit --host; all safety policy still applies")
     power.add_argument("--no-power-management", action="store_true", help="Skip the entire workflow")
     power.add_argument("--no-interruptions", action="store_true", help="Forbid interruption of running guests")
     recovery = power.add_mutually_exclusive_group()
@@ -1376,6 +1486,9 @@ def main():
     recovery.add_argument("--acknowledge", action="store_true", help="Verify original states after manual reconciliation")
     power.add_argument("--no-tailscale", dest="tailscale", action="store_false")
     power.set_defaults(tailscale=True)
+    wake = sub.add_parser("wake-host", help="Preview or explicitly wake a configured physical host over LAN")
+    wake.add_argument("--host", required=True, help="Exact direct physical target key")
+    wake.add_argument("--apply", action="store_true", help="Send a magic packet after validating global and target policy")
     config_scan = sub.add_parser("collect-config", help="Collect selected local configuration and package drift")
     config_scan.add_argument("--host")
     config_scan.add_argument("--include-guests", action="store_true", help="Include cached, managed running Linux guests")
@@ -1443,7 +1556,7 @@ def main():
             return 1
     try:
         targets = load_config(args.config)
-        if getattr(args, "host", None) and args.action not in ("collect-linux", "collect-config", "collect-windows", "winrm-check", "refresh-guests"):
+        if getattr(args, "host", None) and args.action not in ("collect-linux", "collect-config", "collect-windows", "winrm-check", "refresh-guests", "wake-host"):
             if args.host not in targets:
                 parser.error("Unknown target: " + args.host)
             targets = {args.host: targets[args.host]}
@@ -1455,6 +1568,14 @@ def main():
     except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError, sqlite3.Error):
         print("Invalid configuration or credentials file permissions", file=sys.stderr)
         return 2
+    if args.action == "wake-host":
+        try:
+            return wake_host(args, targets, secrets)
+        except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError, paramiko.SSHException,
+                windows_collection.WindowsError, subprocess.SubprocessError) as exc:
+            detail = str(exc) if type(exc) is ValueError or isinstance(exc, windows_collection.WindowsError) else type(exc).__name__
+            print(f"Host wake: ERROR — {detail}", file=sys.stderr)
+            return 1
     if args.action == "refresh-guests":
         try:
             return refresh_guests(args, targets, secrets)

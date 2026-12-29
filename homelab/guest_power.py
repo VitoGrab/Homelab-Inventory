@@ -197,7 +197,7 @@ def decorate(snapshot, policies, groups):
     for key, guest in result.items():
         guest["resources"] = sorted(set(guest["resources"]) | {
             "manual:" + group for group, members in groups.items() if key in members})
-        if policies.get(key, {}).get("reviewed_resources", False):
+        if policies.get(key, {}).get("reviewed_resources", False) and "unobserved-node" not in guest["unknown"]:
             guest["unknown"] = []
     return result
 
@@ -397,6 +397,7 @@ class PowerRun:
     def begin(self, snapshot, steps):
         self.journal = {"version": 1, "created_at": now().isoformat(),
                         "config_digest": policy_digest(self.config), "status": "active",
+                        "node_limit": getattr(self.adapter, "node_limit", None),
                         "original": {k: snapshot[k] for k in sorted({s["key"] for s in steps})},
                         "actions": [], "collections": [], "readiness": []}
         self.save()

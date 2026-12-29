@@ -62,6 +62,13 @@ targets:
       scheme: https
       account: local
       # ca_cert: winrm-ca.pem
+    # Optional physical wake pilot (only configure verified values):
+    # wake:
+    #   method: wol
+    #   mac: "12:34:56:78:9A:BC"
+    #   broadcast: 192.0.2.255
+    #   relay: pve01
+    #   interface: vmbr0  # optional, required if broadcast attachment is ambiguous
 
 # Guest keys are <hypervisor scope>:<VMID> for Proxmox.
 # Use managed only for guests explicitly approved for internal collection.
@@ -101,6 +108,10 @@ guests:
   lab-pve:200:
     name: test-vm
     policy: host-only
+
+# Manual physical-host Wake-on-LAN pilot; no scheduled or automatic wakes.
+host_wake:
+  enabled: false
 
 # Stage 7b is disabled by default; preview is read-only, apply requires opt-in.
 guest_power:

@@ -26,6 +26,7 @@ From the tooling checkout's `homelab/` directory, using the existing
 ```bash
 ../.venv/bin/python collect-inventory.py refresh-guests
 ../.venv/bin/python collect-inventory.py refresh-guests --scope lab-pve
+../.venv/bin/python collect-inventory.py refresh-guests --node pve01
 ../.venv/bin/python collect-inventory.py refresh-guests --host lab-pve:101 --no-interruptions
 ```
 
@@ -36,12 +37,26 @@ are reported separately; a nonzero exit indicates at least one blocked or
 failed operation. The default preview inspects every configured enabled PVE
 scope; `--scope` limits candidates to one cluster or standalone node, and
 `--host` requires an exact scoped ID, not a VM name. Related scopes are
-included when required by resource or dependency declarations. Every member
-of an inspected Proxmox scope must be configured, enabled and online.
-Unsupported/unreachable or inconsistent evidence fails closed.
+included when required by resource or dependency declarations. In full-scope mode every member of an inspected Proxmox scope must be
+configured, enabled and online; quorum is required. Unsupported/unreachable
+or inconsistent evidence fails closed.
+
+Use `--node pve01` for the conservative **node-local** workflow when another
+cluster member is offline. The selected node must be online and report
+cluster quorum and consistent cluster membership/placement. All other
+guests remain unobserved (unknown power state), even on online peers.
+Only the selected node is contacted, only its confirmed guest placements
+are eligible, and interruptions of originally running guests are always
+forbidden. A declared resource/dependency involving an unobserved remote
+guest blocks the affected plan; cross-scope declarations require full-scope
+mode. No remote/offline guest is assumed stopped or woken. The journal
+retains the node limit for recovery. This is not a quorum override.
 
 After reviewing the plan and testing the deployment, set `enabled: true`
-and explicitly request execution:
+and explicitly request execution. For a test of a guest with a still-fresh
+report, add `--include-fresh` together with one exact `--host`. This overrides
+only freshness, not authorization, node or resource constraints.
+
 
 ```bash
 ../.venv/bin/python collect-inventory.py refresh-guests --host lab-pve:101 --no-interruptions --apply
@@ -138,9 +153,9 @@ guest_power:
 ## Evidence and safeguards
 
 The controller verifies known SSH host keys, root privileges and the actual
-Proxmox hostname. It refreshes cluster membership, placements, HA ownership,
+Proxmox hostname. It refreshes cluster membership, quorum, placements, HA ownership,
 status/current, QMP/LXC running state, current and pending configuration,
-PCI/USB maps and live hardware references on **every** required PVE node.
+PCI/USB maps and live hardware references on **every** required PVE node in full-scope mode (selected node only in node-local mode).
 Unknown, frozen, paused, suspended, migrating, locked, pending-config and
 HA-managed guests are not eligible for power transitions. Running process
 identity uses the host boot ID, PID and process start time. Physical devices
@@ -220,7 +235,7 @@ preview/apply against a mocked adapter. They do **not** operate a real VM.
 
 Required operator acceptance before enabling scheduled use:
 
-1. Verify preview against PVE UI and the actual cluster, including an
+1. Verify node-limited preview with a peer offline while the selected node is quorate; then verify the full-scope preview against PVE UI and the actual cluster, including an
    untouched running guest, stopped Linux LXC, stopped Windows VM, fresh
    report, protected running guest and an excluded guest. Check current
    versus pending config, PVE version and the node's native status/power
@@ -241,7 +256,7 @@ Required operator acceptance before enabling scheduled use:
    a changed process token, migration or manual power change require
    intervention rather than blind replay.
 6. Review journal and report diffs; only after live success consider Stage
-   8/9. No notification or automatic scheduling is installed.
+   8/9. No notification or automatic scheduling is installed. Physical host power-on is separately documented in [HOST_WAKE.md](HOST_WAKE.md).
 
 Status: implementation and simulated tests complete; live deployment
 acceptance remains pending.

@@ -1,0 +1,116 @@
+"""No real network sends: policy, directed broadcast and magic packet tests."""
+import importlib.util
+import io
+import json
+from pathlib import Path
+from contextlib import redirect_stdout
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import host_wake
+import yaml
+
+MAC = "12:34:56:78:9A:BC"
+
+
+def config():
+    return {"host_wake": {"enabled": False}, "targets": {
+        "desktop": {"name": "desktop", "enabled": True, "transport": "winrm",
+                    "credentials": "WIN", "wake": {"method": "wol", "mac": MAC,
+                    "broadcast": "192.0.2.255", "relay": "relay"}},
+        "relay": {"name": "relay", "enabled": True, "transport": "ssh",
+                  "credentials": "LINUX", "command_timeout": 30}}}
+
+
+class HostWakeTests(unittest.TestCase):
+    def test_explicit_config_and_global_opt_in(self):
+        cfg = config()
+        self.assertFalse(host_wake.settings(cfg, cfg["targets"], "desktop")["enabled"])
+        cfg["host_wake"]["enabled"] = True
+        plan = host_wake.settings(cfg, cfg["targets"], "desktop")
+        self.assertTrue(plan["enabled"])
+        self.assertEqual(plan["mac"], MAC)
+        self.assertEqual(plan["port"], 9)
+        cfg["targets"]["desktop"]["parent_guest"] = "lab:100"
+        with self.assertRaisesRegex(ValueError, "direct"):
+            host_wake.settings(cfg, cfg["targets"], "desktop")
+
+    def test_reject_invalid_mac_broadcast_and_relay(self):
+        for mac in ["ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00", "01:11:22:33:44:55", "invalid"]:
+            with self.subTest(mac=mac), self.assertRaises(ValueError):
+                host_wake.normalize_mac(mac)
+        for key, value in [("broadcast", "255.255.255.255"), ("broadcast", "224.1.2.3"),
+                           ("relay", "desktop"), ("relay", "unconfigured"), ("port", 123)]:
+            cfg = config()
+            cfg["targets"]["desktop"]["wake"][key] = value
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                host_wake.settings(cfg, cfg["targets"], "desktop")
+
+    def simulate(self, send, broadcast="192.0.2.255"):
+        options = {"mac": MAC, "broadcast": broadcast, "interface": None, "port": 9, "send": send}
+        interfaces = [{"ifname": "eth0", "addr_info": [{"family": "inet", "scope": "global",
+                       "local": "192.0.2.10", "prefixlen": 24}]}]
+        out = io.StringIO()
+        with patch.object(sys, "argv", ["probe", json.dumps(options)]), patch(
+                "subprocess.check_output", return_value=json.dumps(interfaces).encode()), patch(
+                "socket.socket") as sock, patch("time.sleep"), redirect_stdout(out):
+            exec(compile(host_wake.RELAY, "<relay>", "exec"), {})
+            return sock, json.loads(out.getvalue())
+
+    def test_preview_never_opens_socket(self):
+        sock, result = self.simulate(False)
+        self.assertFalse(sock.called)
+        self.assertFalse(result["sent"])
+        self.assertEqual(result["interface"], "eth0")
+
+    def test_magic_packet_exact_bytes_and_target(self):
+        sock, result = self.simulate(True)
+        udp = sock.return_value.__enter__.return_value
+        self.assertEqual(udp.sendto.call_count, 3)
+        packet, address = udp.sendto.call_args.args
+        self.assertEqual(len(packet), 102)
+        self.assertEqual(packet, b"\xff" * 6 + bytes.fromhex(MAC.replace(":", "")) * 16)
+        self.assertEqual(address, ("192.0.2.255", 9))
+        self.assertTrue(result["sent"])
+
+    def test_unattached_broadcast_rejected_before_send(self):
+        with self.assertRaisesRegex(ValueError, "directly connected"):
+            self.simulate(True, "198.51.100.255")
+
+    def test_relay_hostname_mismatch_prevents_command(self):
+        cfg = config()
+        plan = host_wake.settings(cfg, cfg["targets"], "desktop")
+        run = Mock(return_value=(0, "wrong-host"))
+        with self.assertRaisesRegex(ValueError, "hostname mismatch"):
+            host_wake.relay_command(plan, cfg["targets"], {}, Mock(), run, send=True)
+        self.assertEqual(run.call_count, 1)
+
+    def test_cli_wake_disabled_preview_apply_and_ready(self):
+        from argparse import Namespace
+        spec = importlib.util.spec_from_file_location("controller", Path(__file__).with_name("collect-inventory.py"))
+        controller = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(controller)
+        cfg = config()
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            path = base / "config.yaml"
+            path.write_text(yaml.safe_dump(cfg))
+            args = Namespace(config=path, host="desktop", apply=False)
+            relay = Mock(return_value={"interface": "eth0", "source": "192.0.2.10", "sent": False})
+            with patch.object(controller, "BASE", base), patch.object(
+                    controller.windows_collection, "connection_options"), patch.object(
+                    controller.host_wake, "relay_command", relay), patch.object(
+                    controller, "physical_wake_probe", side_effect=[False, True]) as probe:
+                self.assertEqual(controller.wake_host(args, cfg["targets"], {}), 0)
+                self.assertFalse(any(c.kwargs.get("send") for c in relay.call_args_list))
+                args.apply = True
+                with self.assertRaisesRegex(ValueError, "disabled"):
+                    controller.wake_host(args, cfg["targets"], {})
+                self.assertFalse(probe.called)
+                cfg["host_wake"]["enabled"] = True
+                path.write_text(yaml.safe_dump(cfg))
+                self.assertEqual(controller.wake_host(args, cfg["targets"], {}), 0)
+                self.assertEqual(sum(bool(c.kwargs.get("send")) for c in relay.call_args_list), 1)
