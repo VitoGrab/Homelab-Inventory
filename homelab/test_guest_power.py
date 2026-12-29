@@ -1,5 +1,7 @@
 """Deployment-free Stage 7b tests: fake PVE, real planner and durable journal."""
 from copy import deepcopy
+from contextlib import redirect_stdout
+from io import StringIO
 from datetime import datetime, timezone, timedelta
 import importlib.util
 import json
@@ -255,6 +257,29 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(run.journal["status"], "complete")
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
 
+    def test_progress_distinguishes_readiness_and_collection(self):
+        run = self.runner()
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertTrue(run.execute(self.steps, self.snapshot))
+        lines = output.getvalue()
+        markers = ("POWER_CONFIRMED — running", "READINESS_WAIT", "READINESS_CONFIRMED",
+                   "COLLECTION_STARTED", "COLLECTION_COMPLETED")
+        positions = [lines.index(f"{B}: {marker}") for marker in markers]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_readiness_failure_is_distinguished_and_restored(self):
+        self.ready.side_effect = TimeoutError("no SSH")
+        run = self.runner()
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertFalse(run.execute(self.steps, self.snapshot))
+        self.assertIn(f"{B}: READINESS_ERROR", output.getvalue())
+        self.assertNotIn(f"{B}: COLLECTION_STARTED", output.getvalue())
+        self.collect.assert_not_called()
+        self.assertEqual(self.adapter.live[B]["state"], "stopped")
+        self.assertEqual(run.journal["status"], "complete")
+
     def test_collection_failure_restores_both(self):
         self.collect.side_effect = ValueError("mock collection failure")
         run = self.runner()
@@ -493,6 +518,60 @@ class CLIIntegrationTests(unittest.TestCase):
                 self.assertTrue(ready.called and collect.called)
                 self.assertEqual(collect.call_args.args[0]["expected_macs"], {"BC:24:11:12:34:56"})
                 self.assertEqual(collect.call_args.args[0]["parent_host"], "pve-a")
+
+    def test_policy_change_allows_preview_and_verified_manual_ack_not_automatic_recovery(self):
+        from argparse import Namespace
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg = config()
+            cfg["targets"] = {"pve-a": {"scope": "lab", "platform": "proxmox",
+                                        "enabled": True, "transport": "ssh"}}
+            cfg["guests"] = {A: {"name": "a", "policy": "managed"}}
+            cfg["out_dir"] = "reports"
+            path = base / "config.yaml"
+            state = base / "state"
+            state.mkdir()
+            journal_path = state / "guest-power-journal.json"
+            original = {A: guest(A)}
+            adapter = FakePVE(original, journal_path)
+            settings, policies, groups, dependencies = power.topology(cfg)
+            run = power.PowerRun(journal_path, adapter, cfg, settings, policies, groups,
+                                 dependencies, lambda: (EMPTY, EMPTY), Mock(), Mock())
+            run.begin(original, [{"key": A, "action": "running"}])
+            run.transition(A, "running")
+            run.journal["actions"].append({"key": A, "desired": "stopped", "status": "ambiguous"})
+            run.journal["status"] = "manual_intervention"
+            run.save()
+            original_digest = run.journal["config_digest"]
+            cfg["guests"][A]["policy"] = "host-only"
+            path.write_text(yaml.safe_dump(cfg))
+            args = Namespace(config=path, host=None, scope=None, apply=False, recover=True,
+                             acknowledge=False, no_power_management=False, no_interruptions=True, tailscale=False)
+            with patch.object(self.controller, "BASE", base), patch.object(
+                    self.controller.proxmox_power, "ProxmoxPower", return_value=adapter):
+                initial_calls = list(adapter.calls)
+                output = StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(self.controller.refresh_guests(args, cfg["targets"], {}), 0)
+                self.assertIn("CONFIG_CHANGED", output.getvalue())
+                self.assertIn("original=stopped expected=running live=running", output.getvalue())
+                args.apply = True
+                with self.assertRaisesRegex(ValueError, "automatic recovery blocked"):
+                    self.controller.refresh_guests(args, cfg["targets"], {})
+                args.recover, args.acknowledge = False, True
+                with self.assertRaisesRegex(ValueError, "not restored"):
+                    self.controller.refresh_guests(args, cfg["targets"], {})
+                adapter.live[A] = guest(A, "stopped")
+                adapter.live[A]["fingerprint"] = "changed"
+                with self.assertRaisesRegex(ValueError, "not restored"):
+                    self.controller.refresh_guests(args, cfg["targets"], {})
+                adapter.live[A] = guest(A, "stopped")
+                self.assertEqual(self.controller.refresh_guests(args, cfg["targets"], {}), 0)
+                journal = json.loads(journal_path.read_text())
+                self.assertEqual(journal["status"], "complete")
+                self.assertEqual(journal["config_digest"], original_digest)
+                self.assertEqual(journal["acknowledged_config_digest"], power.policy_digest(cfg))
+                self.assertEqual(adapter.calls, initial_calls)
 
     def test_scope_preview_skips_offline_guest_without_failure(self):
         from argparse import Namespace

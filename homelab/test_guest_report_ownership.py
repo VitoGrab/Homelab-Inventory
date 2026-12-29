@@ -23,12 +23,13 @@ class GuestReportOwnershipTests(unittest.TestCase):
         spec.loader.exec_module(cls.controller)
 
     def publish(self, transport, old_deployment, *, macs=None, old_changes=None,
-                blocked=False, path_owner=None, collector_failure=False):
+                blocked=False, path_owner=None, collector_failure=False, old_filename=None,
+                new_filename=None, registry_filename=None):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "reports"
             state = Path(tmp) / "state"
             state.mkdir()
-            path = root / "vms_lxcs/test.yaml"
+            path = root / "vms_lxcs" / (old_filename or "test.yaml")
             path.parent.mkdir(parents=True)
             report = {"generator": "homelab-inventory/" + transport,
                       "schema_version": "1.4" if transport == "linux" else "1.3",
@@ -44,7 +45,7 @@ class GuestReportOwnershipTests(unittest.TestCase):
             path.write_text(previous)
             _, registry, archive = self.controller.state_store.initial()
             if path_owner:
-                archive["devices"][path_owner] = {"id": "test-archive-id", "report_path": str(path)}
+                archive["devices"][path_owner] = {"id": "test-archive-id", "report_path": str(path.with_name(registry_filename or path.name))}
                 self.controller.state_store.save_registry(state, registry, archive)
             before = Mock(side_effect=ValueError("Guest changed") if collector_failure else None)
             module = (self.controller.linux_collection if transport == "linux"
@@ -54,9 +55,9 @@ class GuestReportOwnershipTests(unittest.TestCase):
                 def run():
                     if transport == "linux":
                         return self.controller.collect_linux_target(
-                            dict(TARGET), {}, root, state, registry, False, before)
+                            dict(TARGET, report_file=new_filename or TARGET["report_file"]), {}, root, state, registry, False, before)
                     return self.controller.collect_windows_target(
-                        dict(TARGET), {}, root, state, before)
+                        dict(TARGET, report_file=new_filename or TARGET["report_file"]), {}, root, state, before)
                 if blocked or collector_failure:
                     with self.assertRaises(ValueError):
                         run()
@@ -66,6 +67,7 @@ class GuestReportOwnershipTests(unittest.TestCase):
                     self.assertEqual(yaml.safe_load(path.read_text())["deployment"], report["deployment"])
                     self.assertEqual(yaml.safe_load(path.read_text())["captured_at_utc"], report["captured_at_utc"])
                 before.assert_called_once_with()
+                self.assertEqual(list(path.parent.iterdir()), [path])
 
     def test_numeric_legacy_identity_is_upgraded_for_both_collectors(self):
         for transport in ("linux", "windows"):
@@ -105,6 +107,30 @@ class GuestReportOwnershipTests(unittest.TestCase):
             with self.subTest(transport=transport):
                 self.publish(transport, {"parent_host": "pve-a", "instance_id": "100"},
                              path_owner="guest:other:100", blocked=True)
+
+    def test_case_only_filename_reuses_existing_path(self):
+        for transport in ("linux", "windows"):
+            with self.subTest(transport=transport):
+                self.publish(transport, {"parent_host": "pve-a", "instance_id": "100"},
+                             old_filename="test.yaml", new_filename="Test.yaml")
+
+    def test_case_only_registry_conflict_is_blocked(self):
+        for transport in ("linux", "windows"):
+            with self.subTest(transport=transport):
+                self.publish(transport, {"parent_host": "pve-a", "instance_id": "100"},
+                             path_owner="guest:other:100", registry_filename="TEST.yaml", blocked=True)
+
+    def test_case_variants_are_not_automatically_reconciled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "vms_lxcs"
+            folder.mkdir()
+            for filename in ("test.yaml", "Test.yaml"):
+                (folder / filename).write_text(filename)
+            with self.assertRaisesRegex(ValueError, "filename collision"):
+                self.controller.linux_collection.select_report_path(root, folder, "test.yaml")
+            self.assertEqual({p.name: p.read_text() for p in folder.iterdir()},
+                             {"test.yaml": "test.yaml", "Test.yaml": "Test.yaml"})
 
     def test_live_recheck_failure_preserves_legacy_report(self):
         for transport in ("linux", "windows"):

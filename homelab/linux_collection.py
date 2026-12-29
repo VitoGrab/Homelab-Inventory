@@ -124,12 +124,36 @@ def report_path(root, target, report):
     if target.get("external"):
         folder /= "external"
     filename = target.get("report_file") or f"{report['hostname']}-{report['platform']}.yaml"
+    return select_report_path(root, folder, filename)
+
+
+def select_report_path(root, folder, filename):
+    """Reuse the spelling of an existing case-insensitive basename.
+
+    Never choose between duplicate variants, follow a report symlink, or
+    change the spelling of unrelated reports.
+    """
     if not isinstance(filename, str) or not SAFE.fullmatch(filename) or not filename.endswith(".yaml"):
         raise ValueError("report_file must be a YAML basename")
     path = folder / filename
     if not path.resolve().is_relative_to(root.resolve()):
         raise ValueError("Report path escapes out_dir")
+    if folder.is_dir():
+        matches = [p for p in folder.iterdir() if p.name.casefold() == filename.casefold()]
+        if len(matches) > 1:
+            raise ValueError("Case-insensitive report filename collision; reconcile duplicate reports")
+        if matches:
+            path = matches[0]
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("Existing report path is not a regular file")
     return path
+
+
+def same_report_path(first, second):
+    if not first:
+        return False
+    a, b = Path(first), Path(second)
+    return a.parent.resolve() == b.parent.resolve() and a.name.casefold() == b.name.casefold()
 
 
 def verify_power_report_owner(old, target, report, macs):

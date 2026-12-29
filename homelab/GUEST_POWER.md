@@ -184,7 +184,11 @@ HA-managed guests are not eligible for power transitions. Running process
 identity uses the host boot ID, PID and process start time. Physical devices
 are not detached and guest settings are not edited. A candidate's current
 MAC configuration is required before the verified SSH/WinRM/HAOS collector
-runs. Guest power and identity are checked again before publication.
+runs. Guest power and identity are checked again before publication. Progress
+logs distinguish readiness waiting/confirmation, collection start/completion
+and collection or readiness errors. Existing report basenames are reused
+case-insensitively; multiple case variants require explicit reconciliation,
+not automatic overwrite or deletion.
 Legacy reports with a numeric VMID can be replaced by a scoped report only
 when the recorded parent node, numeric VMID, hostname/platform and collector
 match the verified current target, and authenticated guest MACs intersect the
@@ -245,11 +249,17 @@ their original identities, acknowledge the journal:
 ../.venv/bin/python collect-inventory.py refresh-guests --acknowledge --apply
 ```
 
-Acknowledgement is a read-only live power check plus a local journal update;
-it does not issue power commands. If identity or topology/config changed,
-restore the original configuration for verification or manually archive the
-journal only after documenting and resolving the difference. Never delete
-an active journal merely to bypass the guard.
+The recovery preview prints the journal's original, last confirmed, and live
+power states and whether the original identity is still verified. If the
+deployment configuration changed (for example changing a guest from managed
+to host-only), automatic recovery remains blocked; preview and explicit
+acknowledgement are still available. Acknowledgement is a read-only live
+power check plus a local journal update; it does not issue power commands.
+Every original guest must have a matching live identity and original power
+state. If identity or topology changed, restore the original configuration
+for verification or manually archive the journal only after documenting
+and resolving the difference. Never delete an active journal merely to
+bypass the guard.
 
 ## Validation and release gate
 

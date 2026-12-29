@@ -740,11 +740,13 @@ def collect_linux_target(target, secrets, root, state_dir, registry, link_tailsc
             raise ValueError("Device retired during collection")
         for doc in (registry, archive):
             for other, device in doc["devices"].items():
-                if other != key and device.get("report_path") == str(path):
+                if other != key and linux_collection.same_report_path(device.get("report_path"), path):
                     raise ValueError("Report path belongs to another device")
         if path.exists():
             old = yaml.safe_load(path.read_text(encoding="utf-8"))
-            if not isinstance(old, dict) or old.get("hostname") != report["hostname"] or old.get("platform") != report["platform"]:
+            if (not isinstance(old, dict) or not isinstance(old.get("hostname"), str)
+                    or old["hostname"].casefold() != report["hostname"].casefold()
+                    or old.get("platform") != report["platform"]):
                 raise ValueError("Existing report identity mismatch")
             if before_publish is not None:
                 linux_collection.verify_power_report_owner(old, target, report, macs)
@@ -871,7 +873,7 @@ def collect_windows_target(target, secrets, root, state_dir, before_publish=None
             raise ValueError("Device retired during collection")
         for doc in (registry, archive):
             for other, device in doc["devices"].items():
-                if other != key and device.get("report_path") == str(path):
+                if other != key and linux_collection.same_report_path(device.get("report_path"), path):
                     raise ValueError("Report path belongs to another device")
         windows_collection.verify_existing_report(path, report)
         if before_publish is not None and path.exists():
@@ -1103,26 +1105,49 @@ def refresh_guests(args, targets, secrets):
 
         workflow = guest_power.PowerRun(journal_path, adapter, config, settings, policies, groups,
                                         dependencies, registry_loader, collector, readiness)
+        config_changed = False
+        if incomplete:
+            # Preview and explicit manual acknowledgement are read-only with
+            # respect to guests; a changed policy never authorizes recovery.
+            config_changed = workflow.load(allow_config_change=True)
+            if config_changed and args.recover and args.apply:
+                raise ValueError("Deployment configuration changed; automatic recovery blocked. "
+                                 "Use --recover to inspect and --acknowledge --apply after restoring original states.")
         live = workflow.snapshot()
         no_interruptions = args.no_interruptions or bool(node_limit)
         if node_limit:
             print(f"Node-limited mode: {node_limit}; other nodes remain unobserved; interruptions forbidden")
         registry, archive = registry_loader()
         if incomplete:
-            workflow.load()
+            print("Journal status:", workflow.journal.get("status", "unknown"))
+            if config_changed:
+                print("CONFIG_CHANGED — automatic recovery blocked; manual acknowledgement requires verified original states")
+            restored = True
+            for key, original in sorted(workflow.journal["original"].items()):
+                observed = live.get(key, {})
+                identity_ok = guest_power.same_identity(original, observed)
+                state_ok = original["state"] == observed.get("state")
+                restored &= identity_ok and state_ok
+                print(f"{key}: original={original['state']} expected={workflow.expected(key)['state']} "
+                      f"live={observed.get('state', 'unobserved')} "
+                      f"identity={'confirmed' if identity_ok else 'unverified'}")
             if args.acknowledge:
-                for key, original in workflow.journal["original"].items():
-                    if (key not in live or not guest_power.same_identity(original, live[key])
-                            or original["state"] != live[key]["state"]):
-                        raise ValueError(f"{key}: original identity or power state not restored")
+                if not restored:
+                    raise ValueError("Original guest identity or power state not restored; inspect the differences above")
                 workflow.journal.update(status="complete", incomplete=[], manually_acknowledged_at=utc_now())
+                if config_changed:
+                    workflow.journal["acknowledged_config_digest"] = guest_power.policy_digest(config)
                 workflow.save()
                 print("Verified original power states; journal acknowledged")
                 return 0
-            print("Recoverable confirmed changes:", ", ".join(workflow.outstanding()) or "none")
+            print("Confirmed outstanding changes:", ", ".join(workflow.outstanding()) or "none")
             print("Ambiguous transitions requiring manual review:", ", ".join(sorted(workflow.ambiguous())) or "none")
             if args.apply:
                 return int(not workflow.cleanup())
+            if restored:
+                print("Original identities and states match; --acknowledge --apply can close the journal")
+            else:
+                print("Review and restore original guest states before acknowledging the journal")
             print("Recovery preview only; no power changes")
             return 0
         candidates, preblocked = [], {}

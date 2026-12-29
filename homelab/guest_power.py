@@ -402,10 +402,14 @@ class PowerRun:
                         "actions": [], "collections": [], "readiness": []}
         self.save()
 
-    def load(self):
+    def load(self, allow_config_change=False):
         self.journal = json.loads(self.path.read_text(encoding="utf-8"))
-        if self.journal.get("version") != 1 or self.journal.get("config_digest") != policy_digest(self.config):
-            raise ValueError("Journal version or deployment configuration changed; manual reconciliation required")
+        if self.journal.get("version") != 1:
+            raise ValueError("Unsupported journal version; manual reconciliation required")
+        changed = self.journal.get("config_digest") != policy_digest(self.config)
+        if changed and not allow_config_change:
+            raise ValueError("Deployment configuration changed; manual reconciliation required")
+        return changed
 
     def expected(self, key):
         current = self.journal["original"][key]
@@ -516,9 +520,13 @@ class PowerRun:
                     outcome = {"key": key, "status": "in_progress", "at": now().isoformat()}
                     self.journal["collections"].append(outcome)
                     self.save()
+                    phase = "READINESS"
                     try:
+                        print(f"{key}: READINESS_WAIT — timeout {self.settings['boot_timeout']}s", flush=True)
                         with bounded(self.settings["boot_timeout"], "Guest readiness"):
                             self.readiness(key, self.expected(key), self.settings["boot_timeout"])
+                        print(f"{key}: READINESS_CONFIRMED", flush=True)
+                        phase = "COLLECTION"
                         live = self.snapshot()
                         if key not in live or not same_state(live[key], self.expected(key)):
                             raise ValueError(f"{key}: state changed before collection")
@@ -536,11 +544,13 @@ class PowerRun:
                             # The deadline governs probes and verification, not
                             # the local atomic publication/registry transaction.
                             signal.setitimer(signal.ITIMER_REAL, 0)
+                        print(f"{key}: COLLECTION_STARTED — timeout {self.settings['collection_timeout']}s", flush=True)
                         with bounded(self.settings["collection_timeout"], "Guest collection"):
                             self.collector(key, live[key], verified_publish)
                         outcome["status"] = "success"
+                        print(f"{key}: COLLECTION_COMPLETED", flush=True)
                     except Exception as exc:
-                        print(f"{key}: COLLECTION_ERROR — {type(exc).__name__}: {exc}; retaining last report")
+                        print(f"{key}: {phase}_ERROR — {type(exc).__name__}: {exc}; retaining last report", flush=True)
                         outcome["status"] = "failed"
                         failed = True
                     finally:
@@ -559,9 +569,11 @@ class PowerRun:
                         self.journal["readiness"].append(result)
                         self.save()
                         try:
+                            print(f"{key}: DEPENDENCY_READINESS_WAIT — timeout {self.settings['boot_timeout']}s", flush=True)
                             with bounded(self.settings["boot_timeout"], "Dependency readiness"):
                                 self.readiness(key, self.expected(key), self.settings["boot_timeout"])
                             result["status"] = "success"
+                            print(f"{key}: DEPENDENCY_READINESS_CONFIRMED", flush=True)
                         except BaseException:
                             result["status"] = "failed"
                             raise

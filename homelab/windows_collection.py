@@ -324,12 +324,7 @@ def report_path(root, target, report):
     if target.get("external"):
         folder /= "external"
     name = target.get("report_file") or f"{report['hostname']}-windows.yaml"
-    if not isinstance(name, str) or not linux_collection.SAFE.fullmatch(name) or not name.endswith(".yaml"):
-        raise ValueError("report_file must be a YAML basename")
-    path = folder / name
-    if not path.resolve().is_relative_to(root.resolve()):
-        raise ValueError("Windows report path escapes out_dir")
-    return path
+    return linux_collection.select_report_path(root, folder, name)
 
 
 def verify_existing_report(path, report):
