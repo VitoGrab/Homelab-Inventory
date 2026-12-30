@@ -162,5 +162,103 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(path.read_text(), "previous")
 
 
+    def add_wishlist(self):
+        self.cfg.write_text(self.cfg.read_text() + (
+            "wishlist:\n"
+            "  url: https://www.thingstogetme.com/example-list\n"
+            "  exports:\n"
+            "    - {categories: [Photo], output: photo-wishlist.json}\n"
+            "    - {categories: [Computers, Computrs], output: pc-wishlist.json}\n"
+        ), encoding="utf-8")
+
+    def test_combined_run_fetches_wishlist_once(self):
+        from test_wishlist_export import example_payload
+        self.add_wishlist()
+        with patch.object(exporter.subprocess, "run", side_effect=self.response) as kept:
+            with patch.object(exporter.wishlist_export, "fetch_list", return_value=example_payload()) as fetch:
+                self.assertEqual(exporter.run(self.cfg), 0)
+        self.assertEqual(kept.call_count, 2)
+        fetch.assert_called_once_with("https://www.thingstogetme.com/example-list", 30)
+        photo = json.loads((self.root / "photo-wishlist.json").read_text())
+        pc = json.loads((self.root / "pc-wishlist.json").read_text())
+        self.assertEqual(len(photo["items"]), 1)
+        self.assertEqual(len(pc["items"]), 2)
+        self.assertEqual(photo["exported_at"], pc["exported_at"])
+        self.assertEqual((self.root / "photo-wishlist.json").stat().st_mode & 0o777, 0o600)
+        self.assertTrue((self.root / "photo.json").exists())
+
+    def test_wishlist_only_skips_kept(self):
+        from test_wishlist_export import example_payload
+        self.add_wishlist()
+        with patch.object(exporter.subprocess, "run") as kept:
+            with patch.object(exporter.wishlist_export, "fetch_list", return_value=example_payload()):
+                self.assertEqual(exporter.run(self.cfg, wishlist_only=True), 0)
+        kept.assert_not_called()
+        self.assertFalse((self.root / "photo.json").exists())
+        self.assertTrue((self.root / "pc-wishlist.json").exists())
+
+    def test_kept_only_and_tag_do_not_fetch_wishlist(self):
+        self.add_wishlist()
+        with patch.object(exporter.subprocess, "run", side_effect=self.response):
+            with patch.object(exporter.wishlist_export, "fetch_list") as fetch:
+                self.assertEqual(exporter.run(self.cfg, kept_only=True), 0)
+                self.assertEqual(exporter.run(self.cfg, "Photography"), 0)
+        fetch.assert_not_called()
+
+    def test_wishlist_failure_preserves_previous_and_kept_succeeds(self):
+        self.add_wishlist()
+        previous = self.root / "photo-wishlist.json"
+        previous.write_text("previous")
+        with patch.object(exporter.subprocess, "run", side_effect=self.response):
+            with patch.object(exporter.wishlist_export, "fetch_list", side_effect=ValueError("test")):
+                self.assertEqual(exporter.run(self.cfg), 1)
+        self.assertEqual(previous.read_text(), "previous")
+        self.assertFalse((self.root / "pc-wishlist.json").exists())
+        self.assertTrue((self.root / "photo.json").exists())
+
+    def test_kept_failure_does_not_stop_wishlist(self):
+        from test_wishlist_export import example_payload
+        self.add_wishlist()
+        with patch.object(exporter.subprocess, "run", side_effect=subprocess.TimeoutExpired([], 1)):
+            with patch.object(exporter.wishlist_export, "fetch_list", return_value=example_payload()):
+                self.assertEqual(exporter.run(self.cfg), 1)
+        self.assertTrue((self.root / "photo-wishlist.json").exists())
+        self.assertTrue((self.root / "pc-wishlist.json").exists())
+
+    def test_missing_category_preserves_previous_and_other_category_succeeds(self):
+        from test_wishlist_export import example_payload
+        self.add_wishlist()
+        self.cfg.write_text(self.cfg.read_text().replace("categories: [Photo]", "categories: [Missing]"))
+        previous = self.root / "photo-wishlist.json"
+        previous.write_text("previous")
+        with patch.object(exporter.wishlist_export, "fetch_list", return_value=example_payload()):
+            self.assertEqual(exporter.run(self.cfg, wishlist_only=True), 1)
+        self.assertEqual(previous.read_text(), "previous")
+        self.assertTrue((self.root / "pc-wishlist.json").exists())
+
+    def test_wishlist_config_cross_source_collision_and_duplicates(self):
+        self.add_wishlist()
+        cfg = self.cfg.read_text()
+        for bad in (
+            cfg.replace("photo-wishlist.json", "photo.json"),
+            cfg.replace("[Computers, Computrs]", "[Photo]"),
+            cfg.replace("pc-wishlist.json", "photo-wishlist.json"),
+            cfg.replace("https://www.thingstogetme.com/example-list", "http://example.test/list"),
+        ):
+            self.cfg.write_text(bad)
+            with self.assertRaises(ValueError):
+                exporter.load_config(self.cfg, include_wishlist=True)
+
+    def test_wishlist_only_without_config_is_configuration_error(self):
+        with self.assertRaisesRegex(ValueError, "No wishlist configured"):
+            exporter.run(self.cfg, wishlist_only=True)
+
+    def test_cli_wishlist_only(self):
+        with patch.object(exporter, "run", return_value=0) as run:
+            with patch("sys.argv", ["kept-export.py", "--config", str(self.cfg), "--wishlist-only"]):
+                self.assertEqual(exporter.main(), 0)
+        run.assert_called_once_with(self.cfg, None, wishlist_only=True, kept_only=False)
+
+
 if __name__ == "__main__":
     unittest.main()

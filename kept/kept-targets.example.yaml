@@ -74,3 +74,15 @@ exports:
   - tag: Cables and Adapters
     output: ../reports/kept/cables-and-adapters.json
     profile: default
+
+# Optional wishlist refresh alongside Kept. Uncomment and replace the example
+# share URL and exact category names in the private deployment configuration.
+# Never put an actual list URL or report in this public examples repository.
+# wishlist:
+#   url: https://www.thingstogetme.com/example-list
+#   timeout: 30
+#   exports:
+#     - categories: [Photo Gear]
+#       output: ../reports/wishlist/photography.json
+#     - categories: [Computers, Computer Equipment]
+#       output: ../reports/wishlist/computers.json

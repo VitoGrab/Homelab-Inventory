@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only, configurable Kept inventory exports."""
+"""Read-only Kept inventory and optional Things To Get Me wishlist exports."""
 import argparse
 import json
 import os
@@ -14,6 +14,8 @@ import tempfile
 import yaml
 import paramiko
 from dotenv import dotenv_values
+
+import wishlist_export
 
 
 BASE = Path(__file__).resolve().parent
@@ -60,10 +62,10 @@ UniqueLoader.add_constructor(
 )
 
 
-def load_config(path):
+def load_config(path, *, include_wishlist=False):
     path = Path(path).resolve()
     cfg = mapping(yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueLoader), "config")
-    keys(cfg, ("server", "connection", "profiles", "exports"), "config")
+    keys(cfg, ("server", "connection", "profiles", "exports", "wishlist"), "config")
     server = load_server(cfg.get("server", {}), path.parent)
     conn = mapping(cfg.get("connection"), "connection")
     keys(conn, ("container", "database", "username", "timeout"), "connection")
@@ -93,14 +95,15 @@ def load_config(path):
     if not isinstance(targets, list) or not targets:
         raise ValueError("exports must be a nonempty list")
     jobs = []
-    destinations = set()
+    destinations = {path, SQL.resolve(), Path(__file__).resolve(),
+                    Path(wishlist_export.__file__).resolve(), server["env_file"]}
     for target in targets:
         target = mapping(target, "export")
         keys(target, ("tag", "output", "profile", "format"), "export")
         tag = string(target.get("tag"), "export.tag")
         output = Path(string(target.get("output"), "export.output"))
         output = (path.parent / output).resolve()
-        if output in destinations or output == path or output == SQL.resolve() or output == Path(__file__).resolve():
+        if output in destinations:
             raise ValueError(f"Duplicate or reserved export output: {output}")
         destinations.add(output)
         profile = string(target.get("profile", "default"), "export.profile")
@@ -108,7 +111,42 @@ def load_config(path):
             raise ValueError(f"Unknown profile: {profile}")
         fmt = string(target.get("format", DEFAULT_FORMAT), "export.format")
         jobs.append({"tag": tag, "output": output, "format": fmt, **profiles[profile]})
+    wishlist = load_wishlist(cfg["wishlist"], path.parent, destinations) if "wishlist" in cfg else None
+    if include_wishlist:
+        return {**conn, "server": server}, jobs, wishlist
     return {**conn, "server": server}, jobs
+
+
+def load_wishlist(value, config_dir, destinations):
+    cfg = mapping(value, "wishlist")
+    keys(cfg, ("url", "timeout", "exports"), "wishlist")
+    url = string(cfg.get("url"), "wishlist.url")
+    wishlist_export.source_slug(url)
+    timeout = cfg.get("timeout", 30)
+    if type(timeout) is not int or timeout <= 0:
+        raise ValueError("wishlist.timeout must be a positive integer")
+    targets = cfg.get("exports")
+    if not isinstance(targets, list) or not targets:
+        raise ValueError("wishlist.exports must be a nonempty list")
+    jobs = []
+    assigned = set()
+    for target in targets:
+        target = mapping(target, "wishlist export")
+        keys(target, ("categories", "output"), "wishlist export")
+        categories = target.get("categories")
+        if not isinstance(categories, list) or not categories:
+            raise ValueError("wishlist export.categories must be a nonempty list")
+        for category in categories:
+            string(category, "wishlist category")
+            if category in assigned:
+                raise ValueError("Duplicate wishlist category mapping")
+            assigned.add(category)
+        output = (config_dir / string(target.get("output"), "wishlist export.output")).resolve()
+        if output in destinations:
+            raise ValueError(f"Duplicate or reserved export output: {output}")
+        destinations.add(output)
+        jobs.append({"categories": categories, "output": output})
+    return {"url": url, "timeout": timeout, "jobs": jobs}
 
 
 def load_server(value, config_dir):
@@ -231,8 +269,34 @@ def publish(path, report):
             os.unlink(temp)
 
 
-def run(config_path, tag=None):
-    conn, jobs = load_config(config_path)
+def run_wishlist(config):
+    try:
+        payload = wishlist_export.fetch_list(config["url"], config["timeout"])
+        indexed = wishlist_export.validate_list(payload)
+    except (OSError, ValueError) as exc:
+        # Never publish an empty report on a fetch/format failure.
+        print(f"Wishlist: FAIL — {exc}", file=sys.stderr)
+        return 1
+    exported_at = wishlist_export.utc_now()
+    failures = 0
+    for job in config["jobs"]:
+        label = ", ".join(job["categories"])
+        try:
+            report = wishlist_export.build_report(indexed, job["categories"], exported_at)
+            publish(job["output"], report)
+            print(f"Wishlist [{label}]: OK — {len(report['items'])} items -> {job['output']}")
+        except (OSError, ValueError) as exc:
+            failures += 1
+            print(f"Wishlist [{label}]: FAIL — {exc}", file=sys.stderr)
+    return 1 if failures else 0
+
+
+def run(config_path, tag=None, *, wishlist_only=False, kept_only=False):
+    conn, jobs, wishlist = load_config(config_path, include_wishlist=True)
+    if wishlist_only:
+        if wishlist is None:
+            raise ValueError("No wishlist configured")
+        return run_wishlist(wishlist)
     if tag is not None:
         jobs = [job for job in jobs if job["tag"] == tag]
         if not jobs:
@@ -253,6 +317,10 @@ def run(config_path, tag=None):
             else:
                 detail = str(exc)
             print(f"{job['tag']}: FAIL — {detail}", file=sys.stderr)
+    # A tag filter preserves the legacy Kept-only behavior. Otherwise collect
+    # both sources independently, even if a Kept job failed.
+    if wishlist is not None and tag is None and not kept_only:
+        failures += run_wishlist(wishlist)
     return 1 if failures else 0
 
 
@@ -260,9 +328,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG,
                         help="Override the configuration beside this script")
-    parser.add_argument("--tag", help="Run only exports matching this exact tag")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--tag", help="Run only Kept exports matching this exact tag")
+    modes.add_argument("--kept-only", action="store_true", help="Skip the optional wishlist")
+    modes.add_argument("--wishlist-only", action="store_true", help="Refresh only wishlist reports")
     args = parser.parse_args()
     try:
+        if args.wishlist_only or args.kept_only:
+            return run(args.config, args.tag, wishlist_only=args.wishlist_only,
+                       kept_only=args.kept_only)
         return run(args.config, args.tag)
     except (OSError, ValueError, yaml.YAMLError) as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)

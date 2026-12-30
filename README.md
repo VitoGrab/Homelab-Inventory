@@ -4,7 +4,7 @@ Inventory collection and explicitly opted-in power management for **Unraid**, **
 
 ## Shared Python environment
 
-The infrastructure and Kept collectors use one virtual environment at
+The infrastructure, Kept and optional wishlist collectors use one virtual environment at
 `.venv`. From the repository root:
 
 ```bash
@@ -54,7 +54,8 @@ Confirm with `python -c "import sys; print(sys.executable)"` and
 - [SSH and WinRM credentials](homelab/.env.example): shared template with empty passwords.
 - [Kept targets](kept/kept-targets.example.yaml): local or remote database
   collection, with separate reports for drives, RAM, spare components,
-  networking equipment, and cables/adapters.
+  networking equipment, and cables/adapters; optional Things To Get Me
+  wishlist category exports are configured in the same file.
 
 These are synthetic starting points, not a deployment configuration. Copy
 them only when creating a new private configuration; never replace an existing
@@ -133,7 +134,7 @@ the updated gitlink.
 
 ## Files
 
-- [`kept/`](kept/README.md): configurable read-only Kept inventory collector for local or remote PostgreSQL exports.
+- [`kept/`](kept/README.md): configurable read-only Kept inventory collector for local or remote PostgreSQL exports, with optional Things To Get Me wishlist snapshots in the same run.
 
 - `homelab/homelab-inventory-linux.sh`: Bash collector for Unraid, TrueNAS SCALE, Proxmox VE, and Debian, including guest systems.
 - `homelab/homelab-inventory-windows.ps1`: PowerShell collector for Windows desktops, servers, and Hyper-V hosts/guests.
