@@ -136,6 +136,21 @@ The response is bounded to 16 MiB and normal TLS verification remains enabled.
 All reports are written atomically with mode 0600. A network/parse failure
 preserves both existing wishlist snapshots; a single category failure
 preserves that destination while other valid destinations are refreshed.
+Before replacing each wishlist report, compare its previous successful
+snapshot with the new one using stable item IDs. The console lists missing
+items (not returned by the source) and items explicitly marked received,
+including their previous name, category, ID and quantity when available:
+these are reminders to verify the corresponding owned items in Kept.
+A missing item is not proof of purchase or intentional deletion. An item
+that remains active in another category (including ignored or uncategorized
+categories) is reported separately as still listed, not as removed. Updates
+to the name, price or quantity of the same ID are not removals. A first run
+without a baseline skips comparison; an invalid previous snapshot fails
+that destination and preserves the baseline. A source/category failure
+does not generate a removal alert. The reminder appears once when a
+successful refresh advances the snapshot. No matching or mutation of Kept
+records is attempted.
+
 A failure in either source does not prevent the other source from running.
 The overall exit codes remain 0 (all successful), 1 (collection failure),
 and 2 (invalid configuration). No external dependency is added for this

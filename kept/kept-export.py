@@ -283,8 +283,11 @@ def run_wishlist(config):
         label = ", ".join(job["categories"])
         try:
             report = wishlist_export.build_report(indexed, job["categories"], exported_at)
+            previous = wishlist_export.read_previous(job["output"])
+            changes = wishlist_export.compare_previous(previous, report, payload, indexed)
             publish(job["output"], report)
             print(f"Wishlist [{label}]: OK — {len(report['items'])} items -> {job['output']}")
+            wishlist_export.print_changes(label, changes)
         except (OSError, ValueError) as exc:
             failures += 1
             print(f"Wishlist [{label}]: FAIL — {exc}", file=sys.stderr)

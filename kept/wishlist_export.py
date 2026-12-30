@@ -220,5 +220,84 @@ def build_report(indexed, categories, exported_at=None):
     }
 
 
+def read_previous(path):
+    """Load the last successful snapshot, or None on a genuinely first run."""
+    try:
+        with path.open(encoding="utf-8") as handle:
+            report = json.load(handle)
+    except FileNotFoundError:
+        return None
+    except (ValueError, RecursionError):
+        raise ValueError("Invalid previous wishlist snapshot; previous report retained") from None
+    if (not isinstance(report, dict) or report.get("format") != FORMAT
+            or report.get("source") != "things-to-get-me" or not isinstance(report.get("items"), list)):
+        raise ValueError("Invalid previous wishlist snapshot; previous report retained")
+    items = {}
+    for item in report["items"]:
+        if (not isinstance(item, dict)
+                or any(not nonempty_string(item.get(key)) for key in ("id", "name", "category"))
+                or item["id"] in items):
+            raise ValueError("Invalid previous wishlist item; previous report retained")
+        items[item["id"]] = item
+    return items
+
+
+def compare_previous(previous, report, payload, indexed):
+    """Classify old IDs absent from this export using the full current source.
+
+    A name, price, quantity or category-label edit is not a removal. A wish
+    moved outside this export is still on the list if the source shows it as
+    active, including when moved to an untracked or uncategorized section.
+    """
+    if previous is None:
+        return None
+    current_ids = {item["id"] for item in report["items"]}
+    source_by_id = {item["key"]: item for item in payload["items"]}
+    sections, _ = indexed
+    changes = []
+    for item_id, item in previous.items():
+        if item_id in current_ids:
+            continue
+        source_item = source_by_id.get(item_id)
+        if source_item is None:
+            changes.append(("MISSING", item, None))
+        elif source_item.get("received"):
+            changes.append(("RECEIVED", item, None))
+        else:
+            section = source_item.get("section")
+            category = sections[section]["name"] if isinstance(section, str) and section in sections else None
+            changes.append(("STILL LISTED", item, category))
+    return sorted(changes, key=lambda change: (change[0], change[1]["name"].casefold(), change[1]["id"]))
+
+
+def print_changes(label, changes):
+    """Send a one-run reminder to the operator; never infer Kept ownership."""
+    prefix = f"Wishlist [{label}]"
+    if changes is None:
+        print(f"{prefix}: No previous snapshot; removal check skipped.")
+        return
+    needs_check = [change for change in changes if change[0] != "STILL LISTED"]
+    still_listed = [change for change in changes if change[0] == "STILL LISTED"]
+    if needs_check:
+        print(f"{prefix}: {len(needs_check)} item(s) disappeared from the active wishlist — CHECK IN KEPT:")
+        for status, item, _ in needs_check:
+            print(f"  {status}: {item_label(item)}")
+    else:
+        print(f"{prefix}: No items removed or received since previous snapshot.")
+    if still_listed:
+        print(f"{prefix}: {len(still_listed)} item(s) left this export but remain on the wishlist:")
+        for status, item, category in still_listed:
+            where = json.dumps(category, ensure_ascii=False) if category else "(uncategorized)"
+            print(f"  {status}: {item_label(item)} -> {where}")
+
+
+def item_label(item):
+    # JSON string quoting keeps free-text titles and IDs on a single log line.
+    display = {key: json.dumps(item[key], ensure_ascii=False) for key in ("name", "category", "id")}
+    quantity = item.get("quantity")
+    count = f"; quantity: {quantity}" if type(quantity) is int else ""
+    return f"{display['name']} [category: {display['category']}; id: {display['id']}{count}]"
+
+
 def utc_now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

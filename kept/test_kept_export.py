@@ -1,5 +1,7 @@
 """Unit tests for configuration, collection and safe publication."""
 import importlib.util
+import contextlib
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -258,6 +260,48 @@ class ExportTests(unittest.TestCase):
             with patch("sys.argv", ["kept-export.py", "--config", str(self.cfg), "--wishlist-only"]):
                 self.assertEqual(exporter.main(), 0)
         run.assert_called_once_with(self.cfg, None, wishlist_only=True, kept_only=False)
+
+
+    def test_removed_item_reported_once_and_snapshot_refreshed(self):
+        from test_wishlist_export import example_payload
+
+        self.add_wishlist()
+        payload = example_payload()
+        with patch.object(exporter.wishlist_export, "fetch_list", return_value=payload):
+            first = io.StringIO()
+            with contextlib.redirect_stdout(first):
+                self.assertEqual(exporter.run(self.cfg, wishlist_only=True), 0)
+        self.assertIn("No previous snapshot", first.getvalue())
+        payload["items"] = [i for i in payload["items"] if i["key"] != "photo1"]
+        photo_section = next(s for s in payload["sections"] if s["key"] == "p")
+        photo_section["items"] = [i for i in photo_section["items"] if i["key"] != "photo1"]
+        with patch.object(exporter.wishlist_export, "fetch_list", return_value=payload):
+            second = io.StringIO()
+            with contextlib.redirect_stdout(second):
+                self.assertEqual(exporter.run(self.cfg, wishlist_only=True), 0)
+            third = io.StringIO()
+            with contextlib.redirect_stdout(third):
+                self.assertEqual(exporter.run(self.cfg, wishlist_only=True), 0)
+        self.assertIn("CHECK IN KEPT", second.getvalue())
+        self.assertIn('MISSING: "Camera — żółty"', second.getvalue())
+        self.assertIn('id: "photo1"; quantity: 2', second.getvalue())
+        self.assertNotIn("CHECK IN KEPT", third.getvalue())
+        self.assertIn("No items removed or received", third.getvalue())
+        self.assertEqual(json.loads((self.root / "photo-wishlist.json").read_text())["items"], [])
+
+    def test_invalid_baseline_is_not_overwritten(self):
+        from test_wishlist_export import example_payload
+
+        self.add_wishlist()
+        old = self.root / "photo-wishlist.json"
+        old.write_text("invalid")
+        with patch.object(exporter.wishlist_export, "fetch_list", return_value=example_payload()):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(exporter.run(self.cfg, wishlist_only=True), 1)
+        self.assertEqual(old.read_text(), "invalid")
+        self.assertIn("Invalid previous wishlist snapshot", err.getvalue())
+        self.assertTrue((self.root / "pc-wishlist.json").exists())
 
 
 if __name__ == "__main__":

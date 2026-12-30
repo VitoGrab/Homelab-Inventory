@@ -1,5 +1,9 @@
 """Regression tests for the shared-page adapter, using synthetic data only."""
 import copy
+import contextlib
+import io
+from pathlib import Path
+import tempfile
 from email.message import Message
 import json
 import unittest
@@ -176,6 +180,58 @@ class WishlistTests(unittest.TestCase):
         for url in ("https://www.thingstogetme.com/other", "https://example.test/example-list"):
             with self.assertRaises(ValueError):
                 handler.redirect_request(None, None, 302, "", {}, url)
+
+
+    def test_diff_distinguishes_removed_received_and_moved(self):
+        p = example_payload()
+        old = wishlist.build_report(wishlist.validate_list(p), ["Photo"])
+        old_item = old["items"][0]
+        previous = {
+            old_item["id"]: old_item,
+            "gone": {"id": "gone", "category": "Photo", "name": "Gone"},
+            "received": {"id": "received", "category": "Photo", "name": "Received"},
+            "pc1": {"id": "pc1", "category": "Photo", "name": "Moved to computers"},
+            "gift": {"id": "gift", "category": "Photo", "name": "Moved to untracked"},
+            "free": {"id": "free", "category": "Photo", "name": "Moved to unclassified"},
+        }
+        # The existing wish was renamed/edited, but retains the stable ID.
+        p["items"][0]["name"] = "Renamed camera"
+        p["items"][0]["quantity"] = 1
+        indexed = wishlist.validate_list(p)
+        changes = wishlist.compare_previous(previous, wishlist.build_report(indexed, ["Photo"]), p, indexed)
+        results = {item["id"]: (status, category) for status, item, category in changes}
+        self.assertEqual(results, {
+            "gone": ("MISSING", None),
+            "received": ("RECEIVED", None),
+            "pc1": ("STILL LISTED", "Computrs"),
+            "gift": ("STILL LISTED", "Other"),
+            "free": ("STILL LISTED", None),
+        })
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            wishlist.print_changes("Photo", changes)
+        self.assertIn("2 item(s) disappeared", out.getvalue())
+        self.assertIn('RECEIVED: "Received"', out.getvalue())
+        self.assertIn('STILL LISTED: "Moved to untracked"', out.getvalue())
+        self.assertIn("-> (uncategorized)", out.getvalue())
+        self.assertNotIn("Renamed camera", out.getvalue())
+
+    def test_baseline_validation_and_first_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "old.json"
+            self.assertIsNone(wishlist.read_previous(path))
+            valid = wishlist.build_report(wishlist.validate_list(example_payload()), ["Photo"])
+            path.write_text(json.dumps(valid), encoding="utf-8")
+            prev = wishlist.read_previous(path)
+            self.assertEqual(set(prev), {"photo1"})
+            for bad in (
+                {**valid, "source": "other"},
+                {**valid, "items": [valid["items"][0], valid["items"][0]]},
+                {**valid, "items": [{"id": "x", "name": "Missing category"}]},
+            ):
+                path.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "previous wishlist"):
+                    wishlist.read_previous(path)
 
 
 if __name__ == "__main__":
