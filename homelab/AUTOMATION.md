@@ -178,6 +178,26 @@ full runtime-state path decoupling remains a future improvement.
 
 Full collection is planned monthly; no automatic git push.
 
+### Public DNS inventory (deSEC; future idea, 2026-12-31)
+
+Evaluate an optional read-only DNS provider collector, initially for deSEC.
+Use a dedicated API token with record writes, domain creation/deletion and
+token management disabled; verify effective permissions and current API
+documentation before implementation. Resolve credentials through the existing
+configured environment file (e.g. `DESEC_API_TOKEN`), never through Git.
+
+Collect configured domains, RRsets (names, types, TTLs and values), delegation
+and available public DNSSEC metadata. Evaluate optional zone-file export.
+Keep provider configuration and generated snapshots in the private deployment;
+exclude credentials and sensitive metadata. Use a provider-neutral schema
+where practical, deterministic normalization, pagination and bounded retries.
+Preserve the previous valid snapshot on failure and report additions, changes
+and removals only after a successful complete collection.
+
+Consider a separate `collect-dns` command and later correlation with local
+DNS, Tailscale and reverse-proxy routes. Exact schema, command and scheduling
+remain open. No implementation or live API access has been performed.
+
 ## Report normalization
 
 All controller-published Windows, Linux (including PVE, PBS, Unraid and
